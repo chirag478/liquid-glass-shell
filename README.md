@@ -25,6 +25,7 @@ Settings are in the dock's gear: five looks, light / dark / match Windows, and s
 
 - **Windows:** `build.bat` from an *x64 Native Tools Command Prompt* (Visual Studio 2019+, Windows 10 SDK).
 - **Linux, macOS, WSL:** `./build.sh` with MinGW-w64.
+- **GitHub:** every code change on `main` is built and tested on Windows by `.github/workflows/build.yml`. Download the app from the latest run on the **Actions** tab, under *Artifacts* > *LiquidGlassShell* (kept for 90 days). *Run workflow* there starts a build by hand. `tests/smoke.ps1` is the test: it draws the demo in four states, then starts the full shell, ends it abruptly and checks that the taskbar comes back.
 
 The result is one `.exe` with no installer and no dependencies beyond Windows. It is unsigned, so SmartScreen will ask before the first run.
 
