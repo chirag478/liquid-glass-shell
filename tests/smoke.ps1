@@ -55,6 +55,7 @@ $cpu = $p.TotalProcessorTime; Start-Sleep 5; $p.Refresh()
 Write-Host ("CPU while idle: {0:n0}% of one core" -f (($p.TotalProcessorTime - $cpu).TotalSeconds / 5 * 100))
 Write-Host 'busiest threads (seconds):' (($p.Threads | Sort-Object TotalProcessorTime -Descending | Select-Object -First 6 | ForEach-Object { '{0:n1}' -f $_.TotalProcessorTime.TotalSeconds }) -join ', ')
 $p.Kill(); $p.WaitForExit()
+if (-not (Test-Path $stats)) { throw 'the shell never finished a pass of its main loop' }
 Get-Content $stats
 Start-Sleep 3
 if ($hadBar -and -not [Win]::IsWindowVisible($bar)) { throw 'the taskbar did not come back after a crash' }

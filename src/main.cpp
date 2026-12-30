@@ -11,6 +11,7 @@
 #include <shellapi.h>
 #include <timeapi.h>
 #include <objbase.h>
+#include <map>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -652,7 +653,10 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     Pop lastPop = Pop::None;
     while (g.running) {
         MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+        static std::map<std::pair<HWND, UINT>, int> seen;
+        // A few at a time: a window that keeps asking for attention must not stop the drawing.
+        for (int n = 0; n < 64 && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE); n++) {
+            if (!statsPath.empty()) seen[{m.hwnd, m.message}]++;
             if (m.message == WM_QUIT) g.running = false;
             if (m.message == WM_HOTKEY && !m.hwnd) { if (m.wParam == 1) shell::setPop(Pop::Spotlight); else g.running = false; }
             // In the demo window Ctrl+Space is an ordinary shortcut, not a global one.
@@ -671,6 +675,12 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
             nextStats += 1;
             if (FILE* f = _wfopen(statsPath.c_str(), L"a")) {
                 fprintf(f, "t=%.1f loops=%d frames=%d drawing=%.0fms because: screen=%d pointer=%d bars=%d widgets=%d files=%d\n", seconds(), stats.loops, stats.frames, stats.drawing * 1000, stats.screen, stats.pointer, stats.overlay, stats.widgets, stats.files);
+                for (auto& q : seen) if (q.second > 60) {
+                    wchar_t name[80] = L"";
+                    GetWindowTextW(q.first.first, name, 80);
+                    fprintf(f, "   message 0x%04x x%d to \"%ls\" style %lx/%lx\n", q.first.second, q.second, name, (long)GetWindowLongW(q.first.first, GWL_STYLE), (long)GetWindowLongW(q.first.first, GWL_EXSTYLE));
+                }
+                seen.clear();
                 fclose(f);
             }
             stats = {};
