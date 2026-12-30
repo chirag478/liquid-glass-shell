@@ -5,6 +5,7 @@
 //   LiquidGlassShell.exe --restore       put the Windows taskbar back
 //   ... --demo --shot out.bmp [--open files|search|control|settings|menu]
 //                             [--look 0-3] [--dark|--light] [--backdrop 1-3] [--size 1920x1080]
+//   ... --stats out.txt               append what was drawn each second, and why
 #include "app.h"
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -31,7 +32,8 @@ Hit pressed;                     // copy of the control under the mouse button
 Surface* pressedOn = nullptr;
 LARGE_INTEGER freq, start;
 double lastFrame = 0;
-wstring shotPath, openWhat;
+wstring shotPath, openWhat, statsPath;
+struct { int loops, frames, screen, pointer, overlay, widgets, files; double drawing; } stats{};   // --stats: why frames were drawn
 int shotW = 1360, shotH = 840;
 
 double seconds() { LARGE_INTEGER n; QueryPerformanceCounter(&n); return double(n.QuadPart - start.QuadPart) / freq.QuadPart; }
@@ -285,12 +287,17 @@ bool frame(bool force = false) {
                 float k = s->scale;
                 interest.push_back({s->x + (LONG)(r.x * k), s->y + (LONG)(r.y * k), s->x + (LONG)(r.r() * k), s->y + (LONG)(r.b() * k)});
             }
-        changed |= gfx::pollCapture(interest);
+        if (changed) stats.pointer++;
+        bool seen = gfx::pollCapture(interest);
+        if (seen) stats.screen++;
+        changed |= seen;
     } else if (gfx::captureRunning()) gfx::stopCapture();
     bool moving = g.set.backdrop == kReel;
     bool dirty = g.overlay.dirty || (g.widgets.visible && g.widgets.dirty) || (g.files.visible && g.files.dirty);
     if (!force && !changed && !moving && !dirty) return false;
 
+    stats.frames++;
+    stats.overlay += g.overlay.dirty; stats.widgets += g.widgets.dirty; stats.files += g.files.visible && g.files.dirty;
     g.dt = (float)std::min(t - lastFrame, 1.0 / 30);
     g.time = (float)t;
     lastFrame = t;
@@ -321,6 +328,7 @@ bool frame(bool force = false) {
         gfx::presentScene(g.overlay, true);
     } else gfx::present(g.overlay, true);
     if (gfx::deviceLost()) { restart = true; g.running = false; }
+    stats.drawing += seconds() - t;
     return true;
 }
 
@@ -580,6 +588,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         if (a == L"--dark") theme = 2;
         if (a == L"--light") theme = 1;
         if (a == L"--shot" && more) shotPath = argv[++i];
+        if (a == L"--stats" && more) statsPath = argv[++i];
         if (a == L"--size" && more) swscanf(argv[++i], L"%dx%d", &shotW, &shotH);
         if (a == L"--open" && more) openWhat = argv[++i];
         if (a == L"--look" && more) look = _wtoi(argv[++i]);
@@ -655,6 +664,16 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
             if (g.pop == Pop::Spotlight && keysWnd) { ShowWindow(keysWnd, SW_SHOW); SetForegroundWindow(keysWnd); SetFocus(keysWnd); }
             else if (lastPop == Pop::Spotlight && keysWnd) ShowWindow(keysWnd, SW_HIDE);
             lastPop = g.pop;
+        }
+        stats.loops++;
+        static double nextStats = 1;
+        if (!statsPath.empty() && seconds() > nextStats) {
+            nextStats += 1;
+            if (FILE* f = _wfopen(statsPath.c_str(), L"a")) {
+                fprintf(f, "t=%.1f loops=%d frames=%d drawing=%.0fms because: screen=%d pointer=%d bars=%d widgets=%d files=%d\n", seconds(), stats.loops, stats.frames, stats.drawing * 1000, stats.screen, stats.pointer, stats.overlay, stats.widgets, stats.files);
+                fclose(f);
+            }
+            stats = {};
         }
         if (!shotPath.empty()) {
             double t = seconds();

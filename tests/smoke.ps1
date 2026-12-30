@@ -40,7 +40,8 @@ foreach ($name in $shots.Keys) {
 $bar = [Win]::FindWindow('Shell_TrayWnd', $null)
 $hadBar = $bar -ne [IntPtr]::Zero -and [Win]::IsWindowVisible($bar)
 Write-Host "Windows build $([Environment]::OSVersion.Version), taskbar visible before: $hadBar"
-$p = Start-Process $Exe -PassThru
+$stats = Join-Path $Out 'stats.txt'
+$p = Start-Process $Exe -ArgumentList "--stats `"$stats`"" -PassThru
 Start-Sleep 8
 if ($p.HasExited) { throw "the full shell exited with code $($p.ExitCode)" }
 $glass = [Win]::FindWindow('LiquidGlassShell', 'Liquid Glass')
@@ -52,7 +53,9 @@ if ($affinity -ne 0x11) { $p.Kill(); throw 'the overlay is not excluded from cap
 if ($hadBar -and [Win]::IsWindowVisible($bar)) { $p.Kill(); throw 'the taskbar was not hidden' }
 $cpu = $p.TotalProcessorTime; Start-Sleep 5; $p.Refresh()
 Write-Host ("CPU while idle: {0:n0}% of one core" -f (($p.TotalProcessorTime - $cpu).TotalSeconds / 5 * 100))
+Write-Host 'busiest threads (seconds):' (($p.Threads | Sort-Object TotalProcessorTime -Descending | Select-Object -First 6 | ForEach-Object { '{0:n1}' -f $_.TotalProcessorTime.TotalSeconds }) -join ', ')
 $p.Kill(); $p.WaitForExit()
+Get-Content $stats
 Start-Sleep 3
 if ($hadBar -and -not [Win]::IsWindowVisible($bar)) { throw 'the taskbar did not come back after a crash' }
 if (Get-Process LiquidGlassShell -ErrorAction SilentlyContinue) { throw 'a helper process was left running' }
