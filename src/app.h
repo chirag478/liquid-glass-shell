@@ -50,18 +50,18 @@ inline float mixf(float a, float b, float t) { return a + (b - a) * t; }
 
 // ---------------------------------------------------------------- settings
 struct Look {  // everything the glass shader can be told
-    float refraction = 1.0f, rim = 22, blur = 5, dispersion = 0.35f, tint = 0.26f,
-          saturation = 1.25f, highlight = 0.85f, shadow = 0.9f;
+    float refraction = 2.15f, edge = 5, blur = 3, split = 0.02f, tint = 0, light = 1, shadow = 1;
 };
-enum Backdrop { kLive, kWallpaper, kDunes, kReel };
+enum Backdrop { kLive, kWallpaper, kWaves, kReel };
 struct Settings {
     Look look;
     int preset = 0;            // index into kPresets, -1 = custom
     int theme = 0;             // 0 follow Windows, 1 light, 2 dark
     int backdrop = kLive;
-    float radius = 24, dockSize = 54, magnify = 0.55f;
-    bool replaceTaskbar = true, reserveSpace = true, autoHideDock = false, widgets = true;
+    float radius = 22, dockSize = 54, magnify = 0.52f;
+    bool replaceTaskbar = true, reserveSpace = true, autoHideDock = false, widgets = true, weather = true, system = false;
     int fpsCap = 60;           // 0 = every refresh
+    wstring city;              // weather; empty = found from the internet address
     std::vector<wstring> pinned;
     void load();
     void save() const;
@@ -73,8 +73,16 @@ extern const int kPresetCount;
 // ---------------------------------------------------------------- graphics
 struct GlassPanel {
     Rect r;                    // DIPs, surface space
-    float radius = 24, rim = -1, tint = -1, opacity = 1, magnify = 0, shadow = 1;
+    float radius = 24;
+    float kind = 8;            // light layers of the shader (uK.x): 1 dock, 2 menu, 3 dark window, 4 light window, 8 clear, 9 label
     float blur = 0;            // least blur that keeps text on the panel readable
+    float bend = 1, edge = 0;  // refraction, relative to the chosen look; own edge thickness if above 0
+    Color tint{1, 1, 1, 0};
+    float opacity = 1, strength = 1, shadow = .2f, soft = 10, drop = 0;
+    float tail = 0;            // label: where its pointer is, from the centre
+    int flow = 0;              // panels with the same number run into each other ...
+    float reach = 0;           // ... while this is above 0 (DIPs)
+    float glow = 0;            // light under a finger or pointer
 };
 struct Hit {
     Rect r;
@@ -138,6 +146,7 @@ bool liveAvailable();                                 // capture can work on thi
 bool pollCapture(const std::vector<RECT>& interest);  // true: visible change behind glass
 void stopCapture();
 bool captureRunning();
+float brightness(const RECT& r);                      // of the captured screen, 0..1; -1 if unknown
 void drawBackdrop(int backdrop, float time);          // fills the scene
 void compositeToScene(const Surface& s, const std::vector<RECT>* clip);
 void drawUi(Surface& s);                              // runs s.build into s.ui
@@ -159,6 +168,10 @@ void line(float x0, float y0, float x1, float y1, Color c, float width = 1);
 void circle(float cx, float cy, float r, Color c);
 void arc(float cx, float cy, float r, float from, float to, Color c, float width); // turns
 void text(const wstring& s, const Rect& r, float size, int weight, Color c, Align a = kLeft);
+void lit(const wstring& s, const Rect& r, float size, int weight, Color c, Align a = kLeft);   // with a soft shadow, for clear glass
+void gradient(const Rect& r, float radius, Color top, Color bottom);
+void softShadow(const Rect& r, float radius, float size, float alpha);
+void glyph(const char* name, const Rect& r, Color c);  // the same icons, filled
 float measure(const wstring& s, float size, int weight);
 void icon(const char* name, const Rect& r, Color c, float width = 1.7f);
 void image(ID2D1Bitmap1* b, const Rect& r, float alpha = 1);
@@ -187,6 +200,13 @@ struct Stats { float cpu = 0, mem = 0, disk = 0; ULONGLONG memUsed = 0, memTotal
                int battery = -1; bool charging = false, online = false; };
 const Stats& stats();
 bool pollStats();                                     // true when something changed
+bool pollVolume();                                    // true when it was changed elsewhere
+struct Weather { bool ok = false; wstring city; int temp = 0, high = 0, low = 0, code = 0; bool day = true; };
+const Weather& weather();
+void updateWeather(bool now = false);                 // at most every half hour
+int bluetooth();                                      // -1 none, 0 off, 1 on
+bool wired();                                         // the active connection is a cable
+wstring language();                                   // two letters, of the app in front
 float volume();                                       // -1 when there is no output
 bool muted();
 void setVolume(float v);
@@ -224,7 +244,7 @@ struct App {
     Surface* building = nullptr;                      // the layer whose build() is running
     std::string hoverId, activeId;
     bool dragStart = false;                           // true for the first drag call after a press
-    float rippleX = 0, rippleY = 0, rippleStart = -100;
+    float barLight = 0;                               // brightness behind the menu bar, 0..1
     float bottomInset = 0;                            // DIPs taken by a visible Windows taskbar
     HWND foreground = nullptr;                        // last real app window
     std::vector<AppWindow> windows;

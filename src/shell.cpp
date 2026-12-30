@@ -28,16 +28,21 @@ void App::setAnim(const std::string& id, float v, float vel) { springs[id] = {v,
 
 void App::updateTheme() {
     bool d = set.theme == 2 || (set.theme == 0 && sys::windowsUsesDark());
-    if (d) th = {true, rgb(0xF6F7F9), rgb(0xF6F7F9, .72f), rgb(0xF6F7F9, .48f), rgb(0xFFFFFF, .12f), rgb(0xFFFFFF, .22f),
-                 rgb(0xFFFFFF, .14f), rgb(0x4DA3FF), rgb(0x14171C), rgb(0x1B1E24)};
-    else th = {false, rgb(0x15181D), rgb(0x15181D, .72f), rgb(0x15181D, .52f), rgb(0xFFFFFF, .42f), rgb(0xFFFFFF, .70f),
-               rgb(0x0B1220, .12f), rgb(0x0A6CFF), rgb(0xF7F9FC), rgb(0xFFFFFF)};
+    // For menus and windows. Clear glass (menu bar, dock, widgets, Control Center) always carries white.
+    if (d) th = {true, rgb(0xF6F7F9), rgb(0xF6F7F9, .72f), rgb(0xF6F7F9, .48f), rgb(0xFFFFFF, .10f), rgb(0xFFFFFF, .18f),
+                 rgb(0xFFFFFF, .14f), rgb(0x3D9BFF), rgb(0x14171C), rgb(0x1B1E24)};
+    else th = {false, rgb(0x15181D), rgb(0x15181D, .70f), rgb(0x15181D, .50f), rgb(0x0B1220, .055f), rgb(0x0B1220, .10f),
+               rgb(0x0B1220, .12f), rgb(0x0A6CFF), rgb(0xC3C8D2), rgb(0xFFFFFF)};
     redraw();
 }
 
 namespace shell {
 namespace {
-const float kBarH = 30, kBarY = 6;
+const float kBarH = 44;
+const Color kWhite = rgb(0xFFFFFF);
+Color dim(float a) { return rgb(0xFFFFFF, a); }
+Rect controlAt;                 // the menu bar button the Control Center runs out of
+ULONGLONG hudUntil = 0;         // volume popup
 std::vector<MenuItem> menu;
 float menuX = 0, menuY = 0;
 bool menuAbove = false;
@@ -54,7 +59,6 @@ void saveSoon() {   // sliders fire constantly: write once they settle
 wstring lower(wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
 wstring baseName(const wstring& p) { return lower(p.substr(p.find_last_of(L"\\/") + 1)); }
 bool sameApp(const wstring& a, const wstring& b) { return !a.empty() && (_wcsicmp(a.c_str(), b.c_str()) == 0 || baseName(a) == baseName(b)); }
-void rippleAtPointer() { g.rippleX = g.mx; g.rippleY = g.my; g.rippleStart = g.time; }
 void keyChord(std::initializer_list<WORD> keys) {
     std::vector<INPUT> in;
     for (WORD k : keys) { INPUT i{}; i.type = INPUT_KEYBOARD; i.ki.wVk = k; in.push_back(i); }
@@ -71,7 +75,6 @@ wstring dateText(const wchar_t* fmt) {
     GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, nullptr, fmt, b, 64, nullptr);
     return b;
 }
-wstring sizeText(ULONGLONG n) { wchar_t b[32]; swprintf(b, 32, L"%.0f GB", (double)n / 1073741824.0); return b; }
 
 // ------------------------------------------------------------- small parts
 void slider(Surface& s, const std::string& id, const Rect& r, float v, std::function<void(float)> set) {
@@ -83,16 +86,6 @@ void slider(Surface& s, const std::string& id, const Rect& r, float v, std::func
     ui::circle(x + w * v, y + 1, 8 + grow, rgb(0, .14f));
     ui::circle(x + w * v, y, 7.5f + grow, rgb(0xFFFFFF));
     s.hit(r, id).drag = [=](float fx, float) { set(clampf((fx * r.w - 8) / w, 0, 1)); g.redraw(); };
-}
-void bigSlider(Surface& s, const std::string& id, const Rect& r, const char* icon, float v, std::function<void(float)> set, std::function<void()> tapIcon = nullptr) {
-    auto& t = g.th;
-    ui::fill(r, r.h / 2, t.fill);
-    ui::clip({r.x, r.y, std::max(r.h, r.w * v), r.h});
-    ui::fill(r, r.h / 2, rgb(0xFFFFFF, t.dark ? .88f : .96f));
-    ui::unclip();
-    ui::icon(icon, {r.x + 7, r.cy() - 9, 18, 18}, rgb(0x15181D, .75f));
-    s.hit(r, id).drag = [=](float fx, float) { set(clampf(fx, 0, 1)); g.redraw(); };
-    if (tapIcon) s.hit({r.x, r.y, r.h, r.h}, id + ".i").click = tapIcon;
 }
 void toggle(Surface& s, const std::string& id, const Rect& r, const wstring& label, bool on, std::function<void()> flip, const wstring& note = L"") {
     auto& t = g.th;
@@ -119,21 +112,57 @@ void segments(Surface& s, const std::string& id, const Rect& r, const std::vecto
         s.hit(c, id + std::to_string(i)).click = [=] { pick(i); g.redraw(); };
     }
 }
-void appIcon(const wstring& key, const Rect& r) {
-    if (auto b = sys::shellIcon(key)) { ui::image(b, r); return; }
+// Dock icons: a rounded tile with a light top edge and a small shadow.
+void tileBase(const Rect& r, Color top, Color bottom) {
+    float k = r.w / 54, q = r.w * .24f;
+    ui::softShadow(r, q, 5 * k, .30f);
+    ui::gradient(r, q, top, bottom);
+    ui::stroke(r, q, rgb(0xFFFFFF, .16f), k);
+}
+void drawnTile(const char* icon, const Rect& r, unsigned top, unsigned bottom, bool filled) {
+    tileBase(r, rgb(top), rgb(bottom));
+    Rect i = r.inset(r.w * .21f);
+    if (filled) ui::glyph(icon, i, kWhite); else ui::icon(icon, i, kWhite, 2.3f);
+}
+void bin(const Rect& r) {
+    float k = r.w / 54, x = r.x, y = r.y;
+    ui::softShadow({x + 10 * k, y + 10 * k, 34 * k, 40 * k}, 8 * k, 5 * k, .22f);
+    for (int i = 0; i < 40; i++) {   // tapers towards the bottom
+        float in = 9 + i * .11f, shade = .62f + .22f * i / 40;
+        ui::fill({x + in * k, y + (9 + i) * k, (54 - 2 * in) * k, 1.6f * k}, 0, {shade, shade * 1.01f, shade * 1.03f, .72f});
+    }
+    for (int i = 0; i < 6; i++) { float t = (i + 1) / 7.f; ui::line(x + (9 + 36 * t) * k, y + 14 * k, x + (13.4f + 27.2f * t) * k, y + 47 * k, rgb(0xFFFFFF, .30f), 1.1f * k); }
+    ui::fill({x + 7 * k, y + 6 * k, 40 * k, 6 * k}, 3 * k, rgb(0xF1F3F6));
+    ui::stroke({x + 7 * k, y + 6 * k, 40 * k, 6 * k}, 3 * k, rgb(0x7C8390, .55f), k * .8f);
+}
+void appIcon(const wstring& key, const Rect& r, bool tile = false) {
+    if (auto b = sys::shellIcon(key)) {
+        if (tile) tileBase(r, rgb(0xFFFFFF), rgb(0xE4E8EE));
+        ui::image(b, tile ? r.inset(r.w * .16f) : r);
+        return;
+    }
     // Until (or unless) Windows supplies an icon: a tile with the app's initial.
     unsigned h = 0;
     wstring n = sys::displayName(key);
     for (wchar_t c : n) h = h * 31 + c;
-    static const unsigned tiles[] = {0x2F6FDE, 0x1C8C7C, 0xC2553A, 0x7A55C7, 0xB8862B, 0x3B7A3E};
-    ui::fill(r.inset(r.w * .06f), r.w * .22f, rgb(tiles[h % 6]));
-    ui::text(n.substr(0, 1), r, r.w * .46f, 600, rgb(0xFFFFFF), kCenter);
+    static const unsigned tiles[][2] = {{0x5AA2F2, 0x2563C9}, {0x4FC0B4, 0x1C7E74}, {0xF08A6C, 0xC24A34}, {0xA98BE6, 0x6B48BE}, {0xE9BD5E, 0xB37E1E}, {0x74BE78, 0x357A3C}};
+    tileBase(r, rgb(tiles[h % 6][0]), rgb(tiles[h % 6][1]));
+    ui::text(n.substr(0, 1), r, r.w * .48f, 600, kWhite, kCenter);
 }
-void drawnTile(const char* icon, const Rect& r, unsigned color) {   // the shell's own dock icons
-    Rect i = r.inset(r.w * .05f);
-    ui::fill(i, i.w * .235f, rgb(color));
-    ui::stroke(i, i.w * .235f, rgb(0xFFFFFF, .28f), 1);
-    ui::icon(icon, i.inset(i.w * .2f), rgb(0xFFFFFF), 1.6f);
+
+void speaker(const Rect& r, Color c) {
+    float v = sys::muted() ? 0 : sys::volume();
+    ui::glyph("speaker", r, c);
+    if (v <= 0) { ui::icon("slash", r, c, 2); return; }
+    ui::icon("wave1", r, c, 2);
+    if (v > .4f) ui::icon("wave2", r, c, 2);
+}
+void switches(const Rect& r, Color c) {   // two little sliders
+    float h = r.h * .43f;
+    ui::fill({r.x, r.y, r.w, h}, h / 2, c);
+    ui::circle(r.r() - h / 2, r.y + h / 2, h * .28f, rgb(0x5A5F6A));
+    ui::stroke({r.x, r.b() - h, r.w, h}, h / 2, c, 1.3f);
+    ui::circle(r.x + h / 2, r.b() - h / 2, h * .30f, c);
 }
 
 // ---------------------------------------------------------------- menu bar
@@ -154,24 +183,25 @@ void toggleTaskbar() {
 MenuItem sep() { MenuItem m; m.separator = true; return m; }
 
 void menuBar(Surface& s) {
-    auto& t = g.th;
-    Rect r{8, kBarY, s.dipW() - 16, kBarH};
-    s.glass({r, kBarH / 2, 11, -1, 1, 0, .55f, 4});
-    float x = r.x + 6;
+    // No plate: the bar is only its text, white or black depending on what is behind it.
+    Color ink = g.barLight > .70f ? rgb(0x101318) : kWhite;
+    Rect r{0, 0, s.dipW(), kBarH};
+    s.input.push_back(r);
+    float x = 10;
     auto item = [&](const std::string& id, float w, std::function<void(Rect)> draw, std::function<void(Rect)> click) {
-        Rect c{x, r.y + 3, w, r.h - 6};
-        if (g.hover(id)) ui::fill(c, c.h / 2, t.fillHover);
+        Rect c{x, 10, w, 24};
+        if (g.hover(id)) ui::fill(c, 12, ink.alpha(.16f));
         draw(c);
         s.hit({x, r.y, w, r.h}, id).click = [=] { click(c); };
         x += w;
     };
     auto label = [&](const std::string& id, const wstring& text, int weight, std::function<std::vector<MenuItem>()> items) {
-        item(id, ui::measure(text, 13, weight) + 20, [&](Rect c) { ui::text(text, c, 13, weight, t.ink, kCenter); },
-             [=](Rect c) { openMenu(c.x, r.b() + 6, items()); });
+        item(id, ui::measure(text, 13, weight) + 18, [&](Rect c) { ui::lit(text, {c.x, c.y - .5f, c.w, c.h}, 13, weight, ink, kCenter); },
+             [=](Rect c) { openMenu(c.x, 38, items()); });
     };
-    item("m.logo", 34, [&](Rect c) { ui::icon("drop", {c.cx() - 9, c.cy() - 9, 18, 18}, t.ink, 2); }, [=](Rect c) {
-        openMenu(c.x, r.b() + 6, {
-            {L"Settings", [] { setPop(Pop::Settings); }},
+    item("m.logo", 34, [&](Rect c) { ui::glyph("drop", {c.cx() - 10, c.cy() - 10, 20, 20}, ink); }, [=](Rect c) {
+        openMenu(c.x, 38, {
+            {L"Glass settings", [] { setPop(Pop::Settings); }},
             {L"Search", [] { setPop(Pop::Spotlight); }}, sep(),
             {L"Start menu", [] { keyChord({VK_LWIN}); }},
             {L"Windows quick settings", [] { keyChord({VK_LWIN, 'A'}); }},
@@ -180,17 +210,17 @@ void menuBar(Surface& s) {
             {L"Lock screen", [] { LockWorkStation(); }},
             {L"Quit Liquid Glass", [] { g.running = false; }}});
     });
-    HWND fg = g.foreground;
+    HWND fg = g.demo ? nullptr : g.foreground;
     wstring app = files::isOpen() && !fg ? L"Files" : fg ? sys::displayName(sys::keyForWindow(fg)) : L"Desktop";
     if (app.size() > 28) app = app.substr(0, 27) + L"\u2026";
-    label("m.app", app, 650, [=]() -> std::vector<MenuItem> {
+    label("m.app", app, 700, [=]() -> std::vector<MenuItem> {
         if (!fg) return {{L"Open Files", [] { files::show(true); }}, {L"Personalise Windows", [] { sys::open(L"ms-settings:personalization"); }}};
         return {{L"Minimise", [] { windowCommand(SC_MINIMIZE); }},
                 {IsZoomed(fg) ? L"Restore" : L"Maximise", [=] { windowCommand(IsZoomed(fg) ? SC_RESTORE : SC_MAXIMIZE); }}, sep(),
                 {L"Left half", [] { snap(true); }}, {L"Right half", [] { snap(false); }}, sep(),
                 {L"Close window", [] { windowCommand(SC_CLOSE); }}};
     });
-    label("m.go", L"Go", 400, []() -> std::vector<MenuItem> {
+    label("m.go", L"Go", 600, []() -> std::vector<MenuItem> {
         std::vector<MenuItem> m;
         struct { const wchar_t* n; GUID id; } places[] = {
             {L"Home", {0x5E6C858F, 0x0E22, 0x4760, {0x9A, 0xFE, 0xEA, 0x33, 0x17, 0xB6, 0x71, 0x73}}},
@@ -201,7 +231,7 @@ void menuBar(Surface& s) {
         for (auto& p : places) { GUID id = p.id; m.push_back({p.n, [id] { files::openFolder(sys::knownFolder(id)); }}); }
         return m;
     });
-    label("m.view", L"View", 400, []() -> std::vector<MenuItem> {
+    label("m.view", L"View", 600, []() -> std::vector<MenuItem> {
         std::vector<MenuItem> m;
         for (int i = 0; i < kPresetCount; i++) m.push_back({wstring(kPresets[i].name) + L" glass", [i] { applyPreset(i); }, g.set.preset == i});
         m.push_back(sep());
@@ -211,7 +241,7 @@ void menuBar(Surface& s) {
         m.push_back({L"Desktop widgets", [] { g.set.widgets = !g.set.widgets; g.set.save(); }, g.set.widgets});
         return m;
     });
-    label("m.window", L"Window", 400, []() -> std::vector<MenuItem> {
+    label("m.window", L"Window", 600, []() -> std::vector<MenuItem> {
         std::vector<MenuItem> m;
         for (auto& w : g.windows) {
             HWND h = w.hwnd;
@@ -224,39 +254,58 @@ void menuBar(Surface& s) {
     });
 
     // Right side, laid out from the edge inwards.
-    wstring when = dateText(L"ddd d MMM") + L"  " + timeText();
+    wstring when = dateText(L"ddd d MMM") + L"  " + timeText(), lang = sys::language();
     auto& st = sys::stats();
     wstring batt = st.battery >= 0 ? std::to_wstring(st.battery) + L"%" : L"";
-    float wWhen = ui::measure(when, 13, 500) + 20, wBatt = st.battery >= 0 ? ui::measure(batt, 12, 400) + 42 : 0;
-    x = r.r() - 6 - wWhen - 34 * 4 - wBatt;
+    float wWhen = ui::measure(when, 13, 600) + 20, wBatt = st.battery >= 0 ? ui::measure(batt, 12, 600) + 42 : 0;
+    x = r.r() - 22 - wWhen - 48 - 32 * 3 - 34 - wBatt;
+    item("m.lang", 34, [&](Rect c) { ui::lit(lang, {c.x, c.y - .5f, c.w, c.h}, 12.5f, 600, ink, kCenter); }, [](Rect) { keyChord({VK_LWIN, VK_SPACE}); });
     if (st.battery >= 0) item("m.batt", wBatt, [&](Rect c) {
         Rect b{c.x + 8, c.cy() - 5.5f, 22, 11};
-        ui::stroke(b, 3.5f, t.ink2, 1.2f);
-        ui::fill({b.r() + 1, b.cy() - 2, 1.6f, 4}, .8f, t.ink2);
+        ui::stroke(b, 3.5f, ink.alpha(.7f), 1.2f);
+        ui::fill({b.r() + 1, b.cy() - 2, 1.6f, 4}, .8f, ink.alpha(.7f));
         ui::fill({b.x + 2.2f, b.y + 2.2f, (b.w - 4.4f) * st.battery / 100.f, b.h - 4.4f}, 1.6f,
-                 st.charging ? rgb(0x34C759) : st.battery <= 15 ? rgb(0xFF453A) : t.ink);
-        ui::text(batt, {b.r() + 5, c.y, c.r() - b.r() - 5, c.h}, 12, 400, t.ink);
+                 st.charging ? rgb(0x34C759) : st.battery <= 15 ? rgb(0xFF453A) : ink);
+        ui::lit(batt, {b.r() + 5, c.y, c.r() - b.r() - 5, c.h}, 12, 600, ink);
     }, [](Rect) { sys::open(L"ms-settings:batterysaver"); });
-    auto glyph = [&](const std::string& id, const char* icon, std::function<void()> click, float dim = 1) {
-        item(id, 34, [&](Rect c) { ui::icon(icon, {c.cx() - 8.5f, c.cy() - 8.5f, 17, 17}, t.ink.alpha(dim), 1.9f); }, [=](Rect) { click(); });
-    };
-    glyph("m.net", "wifi", [] { setPop(Pop::Control); }, st.online ? 1.f : .35f);
-    glyph("m.vol", sys::muted() || sys::volume() <= 0 ? "mute" : "volume", [] { setPop(Pop::Control); });
-    s.hits.back().wheel = [](float n) { sys::setVolume(sys::volume() + n * .04f); g.redraw(); };
-    glyph("m.search", "search", [] { setPop(Pop::Spotlight); });
-    glyph("m.control", "control", [] { setPop(Pop::Control); });
-    item("m.clock", wWhen, [&](Rect c) { ui::text(when, c, 13, 500, t.ink, kCenter); }, [](Rect) { g.set.widgets = !g.set.widgets; g.set.save(); });
+    item("m.net", 32, [&](Rect c) { ui::icon(sys::wired() ? "screen" : "wifi", {c.cx() - 9, c.cy() - 9, 18, 18}, ink.alpha(st.online ? 1.f : .4f), 2.1f); }, [](Rect) { setPop(Pop::Control); });
+    item("m.vol", 32, [&](Rect c) { speaker({c.cx() - 9.5f, c.cy() - 9.5f, 19, 19}, ink); }, [](Rect) { setPop(Pop::Control); });
+    s.hits.back().wheel = [](float n) { sys::setVolume(sys::volume() + n * .04f); hudUntil = GetTickCount64() + 1500; g.redraw(); };
+    item("m.search", 32, [&](Rect c) { ui::icon("search", {c.cx() - 9.5f, c.cy() - 9.5f, 19, 19}, ink, 2.2f); }, [](Rect) { setPop(Pop::Spotlight); });
+    controlAt = {x + 2, 10, 44, 24};
+    item("m.control", 48, [&](Rect c) { switches({c.cx() - 7.5f, c.cy() - 7, 15, 14}, ink); }, [](Rect) { setPop(Pop::Control); });
+    item("m.clock", wWhen, [&](Rect c) { ui::lit(when, {c.x, c.y - .5f, c.w, c.h}, 13, 600, ink, kCenter); }, [](Rect) { g.set.widgets = !g.set.widgets; g.set.save(); });
 }
 
 // -------------------------------------------------------------------- dock
-struct DockItem { std::string id; wstring key, name; const char* tile = nullptr; unsigned color = 0; bool separator = false;
+struct DockItem { std::string id; wstring key, name; const char* tile = nullptr; unsigned top = 0, bottom = 0; bool filled = false, separator = false;
                   std::vector<AppWindow> wins; bool open = false; std::function<void()> run; bool pinned = false; };
 
 std::vector<DockItem> dockItems() {
     std::vector<DockItem> v;
-    DockItem f; f.id = "d.files"; f.name = L"Files"; f.tile = "folder"; f.color = 0x1F7AE0; f.open = files::isOpen();
+    DockItem f; f.id = "d.files"; f.name = L"Files"; f.tile = "folder"; f.top = 0x5BB8F8; f.bottom = 0x1668D8; f.filled = true; f.open = files::isOpen();
     f.run = [] { files::show(true); };
     v.push_back(f);
+    DockItem a; a.id = "d.apps"; a.name = L"Search"; a.tile = "search"; a.top = 0x3C4653; a.bottom = 0x161D27; a.run = [] { setPop(Pop::Spotlight); };
+    v.push_back(a);
+    if (g.demo) {   // the demo window shows the shell, not this PC's own apps
+        struct { const char *id, *icon; const wchar_t *name, *open; unsigned top, bottom; bool filled; } own[] = {
+            {"d.x1", "globe", L"Browser", L"https://www.bing.com", 0x58C4D6, 0x1B7C93, false}, {"d.x2", "picture", L"Photos", L"ms-photos:", 0xFFB48A, 0xE0694F, false},
+            {"d.x3", "moon", L"Dark mode", L"", 0xA58AE8, 0x6246B4, true}, {"d.x4", "widgets", L"Widgets", L"", 0x54B9CB, 0x1F7288, false},
+            {"d.x5", "music", L"Music", L"mswindowsmusic:", 0xFB7185, 0xD02F4E, false}, {"d.x6", "drop", L"Next look", L"", 0x5AA6F0, 0x1E56B8, true}};
+        for (int i = 0; i < 6; i++) {
+            auto& o = own[i];
+            DockItem d; d.id = o.id; d.name = o.name; d.tile = o.icon; d.top = o.top; d.bottom = o.bottom; d.filled = o.filled;
+            wstring to = o.open;
+            d.run = [i, to] {
+                if (i == 2) { g.set.theme = g.th.dark ? 1 : 2; g.updateTheme(); }
+                else if (i == 3) g.set.widgets = !g.set.widgets;
+                else if (i == 5) applyPreset((g.set.preset + 1) % kPresetCount);
+                else sys::open(to);
+            };
+            v.push_back(d);
+        }
+    }
     std::vector<bool> used(g.windows.size());
     auto add = [&](const wstring& key, bool pinned) {
         DockItem d;
@@ -275,17 +324,15 @@ std::vector<DockItem> dockItems() {
         };
         v.push_back(d);
     };
-    for (auto& p : g.set.pinned) add(p, true);
-    bool split = false;
-    for (size_t i = 0; i < g.windows.size(); i++) if (!used[i] && !g.windows[i].key.empty()) {
-        if (!split) { DockItem d; d.separator = true; v.push_back(d); split = true; }
+    if (!g.demo) for (auto& p : g.set.pinned) add(p, true);
+    if (!g.demo) for (size_t i = 0; i < g.windows.size(); i++) if (!used[i] && !g.windows[i].key.empty()) {
         wstring key = g.windows[i].key;
         add(key, false);
     }
-    DockItem d; d.separator = true; v.push_back(d);
-    DockItem c; c.id = "d.settings"; c.name = L"Glass settings"; c.tile = "gear"; c.color = 0x5B6472; c.run = [] { setPop(Pop::Settings); };
-    DockItem b; b.id = "d.bin"; b.name = L"Recycle Bin"; b.tile = "trash"; b.color = 0x8A929E; b.run = [] { sys::open(L"shell:RecycleBinFolder"); };
+    DockItem c; c.id = "d.settings"; c.name = L"Glass settings"; c.tile = "control"; c.top = 0x8E99A8; c.bottom = 0x4C5664; c.open = g.pop == Pop::Settings; c.run = [] { setPop(Pop::Settings); };
     v.push_back(c);
+    DockItem d; d.separator = true; v.push_back(d);
+    DockItem b; b.id = "d.bin"; b.name = L"Recycle Bin"; b.run = [] { sys::open(L"shell:RecycleBinFolder"); };
     v.push_back(b);
     return v;
 }
@@ -316,13 +363,15 @@ void dock(Surface& s) {
     auto& t = g.th;
     auto items = dockItems();
     float W = s.dipW(), H = s.dipH() - g.bottomInset, mx = g.mx / s.scale, my = g.my / s.scale;
-    float base = g.set.dockSize, gap = 6, pad = 9, sepW = 13;
+    float base = g.set.dockSize, gap = 14, pad = 11, padT = 12, padB = 17, sepW = 12;
     // Shrink to fit a crowded dock.
     float icons = 0, fixed = pad * 2;
     for (auto& i : items) { if (i.separator) fixed += sepW; else { icons++; fixed += gap; } }
-    base = std::min(base, std::max(20.f, (W - 60 - fixed) / std::max(icons, 1.f)));
+    base = std::min(base, std::max(20.f, (W - 40 - fixed) / std::max(icons, 1.f)));
     float rest = fixed - gap + icons * base;
-    float h = base + pad * 2, x0 = (W - rest) / 2;
+    if (base < g.set.dockSize) { gap = std::max(5.f, gap * base / g.set.dockSize); fixed = pad * 2 + icons * gap + sepW; }
+    rest = fixed - gap + icons * base;
+    float h = base + padT + padB, x0 = (W - rest) / 2;
 
     static bool over = false;
     bool blocked = g.pop != Pop::None && g.pop != Pop::Settings;
@@ -332,7 +381,7 @@ void dock(Surface& s) {
         hide = g.anim("dock.hide", want || g.pop == Pop::Menu ? 0.f : 1.f, 300, 32) * (h + 24);
         s.input.push_back({x0, H - 3, rest, 3});
     }
-    float y = H - h - 10 + hide;
+    float y = H - h - 6 + hide;
     over = !blocked && mx > x0 - 12 && mx < x0 + rest + 12 && my > y - (over ? base * g.set.magnify : 0) && my < H;
     float wake = g.anim("dock.wake", over ? 1.f : 0.f, 380, 34);
 
@@ -341,13 +390,16 @@ void dock(Surface& s) {
     float total = pad * 2 - gap, cx = x0 + pad;
     for (size_t i = 0; i < items.size(); i++) {
         if (items[i].separator) { total += sepW; cx += sepW; continue; }
-        float d = (mx - (cx + base / 2)) / (base * 1.25f);
+        float d = (mx - (cx + base / 2)) / (base * 1.5f);
         size[i] = base * (1 + g.set.magnify * wake * expf(-d * d));
         total += size[i] + gap;
         cx += base + gap;
     }
     Rect panel{(W - total) / 2, y, total, h};
-    s.glass({panel, std::min(g.set.radius, h / 2), -1, -1, 1, 0.02f, 1});
+    GlassPanel plate{panel, std::min(g.set.radius, h / 2)};
+    plate.kind = t.dark ? 1.f : 1.3f;
+    plate.blur = 4;
+    s.glass(plate);
     if (over) s.input.push_back({panel.x, y - base * g.set.magnify - 4, panel.w, h + base * g.set.magnify + 14});
     s.input.push_back({panel.x, y, panel.w, H - y});
 
@@ -355,24 +407,28 @@ void dock(Surface& s) {
     for (size_t i = 0; i < items.size(); i++) {
         auto& d = items[i];
         if (d.separator) {
-            ui::line(x + sepW / 2 - gap / 2, y + 14, x + sepW / 2 - gap / 2, y + h - 14, t.dark ? rgb(0xFFFFFF, .22f) : rgb(0x0B1220, .20f));
+            ui::line(x + sepW / 2 - gap / 2, y + 14, x + sepW / 2 - gap / 2, y + h - 17, t.dark ? rgb(0xFFFFFF, .26f) : rgb(0x0B1220, .26f));
             x += sepW;
             continue;
         }
         float bounce = g.anim("b." + d.id, 0, 210, 9);
         float press = g.activeId == d.id ? .94f : 1.f;
-        Rect r{x, y + h - pad - size[i] - 1 - fabsf(bounce), size[i], size[i]};
+        Rect r{x, y + h - padB - size[i] - fabsf(bounce), size[i], size[i]};
         Rect a{r.cx() - r.w * press / 2, r.b() - r.h * press, r.w * press, r.h * press};
-        if (d.tile) drawnTile(d.tile, a, d.color); else appIcon(d.key, a.inset(a.w * .03f));
-        if (d.open) ui::circle(r.cx(), y + h - 4.5f, 2, t.ink);
+        if (d.tile) drawnTile(d.tile, a, d.top, d.bottom, d.filled); else if (d.key.empty()) bin(a); else appIcon(d.key, a, true);
+        if (d.open) ui::circle(r.cx(), y + h - 7.5f, 2.1f, t.dark ? rgb(0xFFFFFF, .9f) : rgb(0x101318));
         auto& hit = s.hit({x - gap / 2, r.y, size[i] + gap, H - r.y}, d.id);
-        hit.click = [run = d.run] { rippleAtPointer(); run(); };
+        hit.click = [run = d.run] { run(); };
         hit.right = [=] { dockMenu(d, r.cx(), y - 8); };
         if (g.hover(d.id) && !blocked) {
             float w = ui::measure(d.name, 13, 500) + 24;
-            Rect tip{clampf(r.cx() - w / 2, 8, W - w - 8), r.y - 38, w, 28};
-            s.glass({tip, 14, 9, std::max(g.set.look.tint, .45f), 1, 0, .6f, 10});
-            ui::text(d.name, tip, 13, 500, t.ink, kCenter);
+            Rect tip{clampf(r.cx() - w / 2, 8, W - w - 8), r.y - 38, w, 24};
+            GlassPanel p{tip, 12};
+            p.kind = t.dark ? 9.f : 9.3f;
+            p.bend = .42f; p.edge = 5; p.blur = 5; p.shadow = .14f; p.soft = 5;
+            p.tail = r.cx() - tip.cx();
+            s.glass(p);
+            ui::text(d.name, {tip.x, tip.y - .5f, tip.w, tip.h}, 13, 500, t.ink, kCenter);
         }
         x += size[i] + gap;
     }
@@ -380,13 +436,19 @@ void dock(Surface& s) {
 
 // ---------------------------------------------------------------- popovers
 // Scales a popover in from its anchor with a little overshoot.
-void popIn(Surface& s, const Rect& r, float ax, float ay, float tint, float radius) {
+void popIn(Surface& s, const Rect& r, float ax, float ay, GlassPanel p) {
     float k = g.anim("pop", 1, 430, 27), z = .86f + .14f * k, o = clampf(k * 1.5f, 0, 1);
-    Rect p{ax + (r.x - ax) * z, ay + (r.y - ay) * z, r.w * z, r.h * z};
-    GlassPanel gp{p, radius, -1, std::max(g.set.look.tint, tint + .18f), o, 0, 1.2f, 18};
-    s.glass(gp);
+    p.r = {ax + (r.x - ax) * z, ay + (r.y - ay) * z, r.w * z, r.h * z};
+    p.opacity = o;
+    s.glass(p);
     gfx::dc->SetTransform(D2D1::Matrix3x2F::Scale(z, z, D2D1::Point2F(ax, ay)));
     ui::setOpacity(o);
+}
+GlassPanel menuGlass(float radius) {
+    GlassPanel p{{}, radius};
+    p.kind = g.th.dark ? 2.f : 2.3f;
+    p.bend = .65f; p.edge = 9; p.blur = 24; p.soft = 18;
+    return p;
 }
 void popDone() { gfx::dc->SetTransform(D2D1::Matrix3x2F::Identity()); ui::setOpacity(1); }
 
@@ -397,7 +459,7 @@ void drawMenu(Surface& s) {
     w = std::min(w, 420.f);
     Rect r{menuAbove ? menuX - w / 2 : menuX, menuAbove ? menuY - h : menuY, w, h};
     r.x = clampf(r.x, 8, s.dipW() - w - 8);
-    popIn(s, r, menuAbove ? menuX : r.x + 20, menuAbove ? r.b() : r.y, .36f, 14);
+    popIn(s, r, menuAbove ? menuX : r.x + 20, menuAbove ? r.b() : r.y, menuGlass(12));
     float y = r.y + 6;
     s.hit(r, "menu");
     for (size_t i = 0; i < menu.size(); i++) {
@@ -406,7 +468,7 @@ void drawMenu(Surface& s) {
         Rect c{r.x + 6, y, r.w - 12, 28};
         std::string id = "menu." + std::to_string(i);
         bool hot = g.hover(id) && m.run;
-        if (hot) ui::fill(c, 9, t.accent);
+        if (hot) ui::fill(c, 8, t.accent);
         Color ink = hot ? rgb(0xFFFFFF) : m.run ? t.ink : t.ink3;
         if (m.checked) ui::icon("check", {c.x + 7, c.cy() - 7, 14, 14}, ink, 2.6f);
         ui::text(m.label, {c.x + 28, c.y, c.w - 36, c.h}, 13, 400, ink);
@@ -417,76 +479,168 @@ void drawMenu(Surface& s) {
     popDone();
 }
 
-void tile(Surface& s, const std::string& id, const Rect& r, const char* icon, const wstring& title, const wstring& sub, bool on, std::function<void()> click) {
-    auto& t = g.th;
-    ui::fill(r, 18, g.hover(id) ? t.fillHover : t.fill);
-    ui::circle(r.x + 28, r.cy(), 16, on ? t.accent : t.dark ? rgb(0xFFFFFF, .18f) : rgb(0x0B1220, .12f));
-    ui::icon(icon, {r.x + 19, r.cy() - 9, 18, 18}, on ? rgb(0xFFFFFF) : t.ink, 1.9f);
-    ui::text(title, {r.x + 52, r.cy() - 18, r.w - 58, 18}, 13, 600, t.ink);
-    ui::text(sub, {r.x + 52, r.cy(), r.w - 58, 17}, 12, 400, t.ink2);
-    s.hit(r, id).click = [=] { rippleAtPointer(); click(); g.redraw(); };
+// Control Center: every tile is its own piece of glass. They run out of the menu bar as one drop and part.
+struct Pieces {
+    Surface& s;
+    float k, x0, y0;
+    int n = 0;
+    Pieces(Surface& s, float x, float y) : s(s), k(g.anim("drop", 1, 190, 21)), x0(x), y0(y) {}
+    static Rect cell(float x0, float y0, float c, float r, float cw, float rh) {
+        const float step = 73.4f, size = 62;
+        return {x0 + c * step, y0 + r * step, cw * step - (step - size), rh * step - (step - size)};
+    }
+    // Draws the glass of one piece and calls `inside` with where its content goes.
+    void add(const std::string& id, const Rect& to, float radius, std::function<void()> click, std::function<void(const Rect&)> inside, bool lit = false) {
+        float late = .05f * n++, u = clampf((k - late) / (1 - late), 0, 1.08f);
+        float down = std::min(u * 1.25f, std::max(1.f, u));     // falls first, then spreads
+        Rect f = controlAt, r{mixf(f.x, to.x, u), mixf(f.y, to.y, down), mixf(f.w, to.w, u), mixf(f.h, to.h, u)};
+        GlassPanel p{r, mixf(12, radius, clampf(u, 0, 1))};
+        p.kind = 8; p.blur = 3; p.flow = 1;
+        p.reach = std::max(0.f, 15 * (1 - k * 1.03f));
+        p.tint = {.13f, .13f, .15f, lit ? .10f : .20f};
+        p.shadow = .22f; p.soft = 9; p.drop = 2;
+        p.glow = g.anim("glow." + id, g.activeId == id ? 1.f : g.hover(id) && click ? .35f : 0.f, 300, 30);
+        s.glass(p);
+        float o = clampf((u - .55f) / .4f, 0, 1);
+        if (o <= 0) return;
+        gfx::dc->SetTransform(D2D1::Matrix3x2F::Translation(r.cx() - to.cx(), r.cy() - to.cy()));
+        ui::setOpacity(o);
+        auto& h = s.hit(to, id);
+        if (click) h.click = [click] { click(); g.redraw(); };
+        inside(to);
+        ui::setOpacity(1);
+        gfx::dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+    void capsule(const std::string& id, const Rect& r, const wstring& title, const wstring& sub, bool on, std::function<void()> click, std::function<void(Rect, Color)> icon) {
+        add(id, r, 31, click, [=](const Rect& r) {
+            ui::circle(r.x + 30, r.cy(), 17.5f, on ? kWhite : dim(.18f));
+            icon({r.x + 20, r.cy() - 10, 20, 20}, on ? rgb(0x0A6CFF) : kWhite);
+            if (sub.empty()) ui::lit(title, {r.x + 54, r.y, r.w - 60, r.h}, 13, 600, kWhite);
+            else {
+                ui::lit(title, {r.x + 54, r.cy() - 17, r.w - 62, 18}, 13, 600, kWhite);
+                ui::lit(sub, {r.x + 54, r.cy() - 1, r.w - 62, 17}, 11.5f, 500, dim(.95f));
+            }
+        });
+    }
+    void round(const std::string& id, const Rect& r, bool on, std::function<void()> click, std::function<void(Rect, Color)> icon) {
+        add(id, r, 31, click, [=](const Rect& r) { icon({r.cx() - 13, r.cy() - 13, 26, 26}, kWhite.alpha(on ? 1.f : .8f)); }, on);
+    }
+};
+// Name, small icon, thin line, large icon.
+void level(Surface& s, const std::string& id, const Rect& r, const wstring& name, float v, std::function<void(float)> set, bool sound) {
+    float o = v < 0 ? .45f : 1.f, x = r.x + 36, w = r.w - (sound ? 112 : 73), y = r.y + 41;
+    ui::lit(name, {r.x + 15, r.y + 9, 160, 18}, 13, 600, kWhite);
+    if (v < 0) ui::lit(L"Not available", {r.r() - 115, r.y + 9, 100, 18}, 11.5f, 500, dim(.8f), kRight);
+    if (sound) {
+        ui::glyph("speaker", {r.x + 11, y - 7.5f, 15, 15}, dim(o));
+        Rect big{x + w + 8, y - 9, 18, 18};
+        ui::glyph("speaker", big, dim(o));
+        ui::icon("wave1", big, dim(o), 2);
+        ui::icon("wave2", big, dim(o), 2);
+    } else {
+        ui::icon("sun", {r.x + 14, y - 7, 14, 14}, dim(o), 2.4f);
+        ui::icon("sun", {x + w + 8, y - 10, 20, 20}, dim(o), 2);
+    }
+    ui::fill({x, y - 2, w, 4}, 2, dim(.34f));
+    if (v < 0) return;
+    ui::softShadow({x, y - 1, w * v, 2}, 1, 3, .12f);
+    ui::fill({x, y - 2, std::max(4.f, w * v), 4}, 2, kWhite);
+    float grab = g.anim("k." + id, g.hover(id) || g.activeId == id ? 1.f : 0.f, 600, 40);
+    if (grab > .02f) {
+        Rect knob{x + w * v - 11 * grab, y - 7.5f * grab, 22 * grab, 15 * grab};
+        ui::softShadow(knob, 7.5f * grab, 3, .22f);
+        ui::fill(knob, 7.5f * grab, kWhite);
+    }
+    Rect hit{x - 6, r.y + 27, w + 12, r.h - 27};
+    s.hit(hit, id).drag = [=](float f, float) { set(clampf((f * (w + 12) - 6) / w, 0, 1)); g.redraw(); };
+    s.hits.back().wheel = [=](float n) { set(clampf(v + n * .04f, 0, 1)); g.redraw(); };
 }
 
 void controlCenter(Surface& s) {
-    auto& t = g.th;
-    bool vol = sys::volume() >= 0, br = sys::brightness() >= 0;
-    float w = 332, h = 12 + 68 * 2 + (vol ? 68 : 0) + (br ? 68 : 0) + 60 + 84;
-    Rect r{s.dipW() - w - 10, kBarY + kBarH + 8, w, h};
-    popIn(s, r, r.r() - 60, r.y, .22f, 26);
-    s.hit(r, "cc");
-    float x = r.x + 12, y = r.y + 12, tw = (w - 32) / 2;
+    float x = s.dipW() - 293, y = 58;
+    Pieces p(s, x, y);
+    auto at = [&](float c, float r, float w = 1, float h = 1) { return Pieces::cell(x, y, c, r, w, h); };
+    auto line = [](const char* n, float width = 2) { return [n, width](Rect r, Color c) { ui::icon(n, r, c, width); }; };
+    auto page = [](const wchar_t* u) { return [u] { setPop(Pop::None); sys::open(u); }; };
     auto& st = sys::stats();
-    tile(s, "c.net", {x, y, tw, 60}, "wifi", L"Network", st.online ? L"Connected" : L"Offline", st.online, [] { setPop(Pop::None); sys::open(L"ms-settings:network-status"); });
-    tile(s, "c.bt", {x + tw + 8, y, tw, 60}, "bluetooth", L"Bluetooth", L"Open settings", false, [] { setPop(Pop::None); sys::open(L"ms-settings:bluetooth"); });
-    y += 68;
-    tile(s, "c.dark", {x, y, tw, 60}, g.th.dark ? "moon" : "sun", L"Appearance", g.th.dark ? L"Dark" : L"Light", g.th.dark,
-         [] { g.set.theme = g.th.dark ? 1 : 2; g.updateTheme(); g.set.save(); });
-    tile(s, "c.wid", {x + tw + 8, y, tw, 60}, "widgets", L"Widgets", g.set.widgets ? L"On the desktop" : L"Hidden", g.set.widgets,
-         [] { g.set.widgets = !g.set.widgets; g.set.save(); });
-    y += 68;
-    auto card = [&](const wstring& name, float hh) { ui::fill({x, y, w - 24, hh}, 18, t.fill); ui::text(name, {x + 14, y + 6, 200, 18}, 12.5f, 600, t.ink); };
-    if (vol) {
-        card(L"Sound", 60);
-        bigSlider(s, "c.vol", {x + 10, y + 27, w - 44, 26}, sys::muted() ? "mute" : "volume", sys::muted() ? 0 : sys::volume(), sys::setVolume,
-                  [] { sys::setMuted(!sys::muted()); g.redraw(); });
-        y += 68;
-    }
-    if (br) {
-        card(L"Display", 60);
-        bigSlider(s, "c.br", {x + 10, y + 27, w - 44, 26}, "sun", sys::brightness(), sys::setBrightness);
-        y += 68;
-    }
-    ui::fill({x, y, w - 24, 52}, 18, t.fill);
-    ui::text(L"Media", {x + 14, y, 90, 52}, 12.5f, 600, t.ink);
-    struct { const char* i; WORD k; } keys[] = {{"prev", VK_MEDIA_PREV_TRACK}, {"play", VK_MEDIA_PLAY_PAUSE}, {"next", VK_MEDIA_NEXT_TRACK}};
-    for (int i = 0; i < 3; i++) {
-        Rect b{r.r() - 24 - (3 - i) * 46.f, y + 6, 40, 40};
-        std::string id = "c.k" + std::to_string(i);
-        if (g.hover(id)) ui::circle(b.cx(), b.cy(), 19, t.fillHover);
-        ui::icon(keys[i].i, b.inset(10), t.ink, 2);
-        WORD k = keys[i].k;
-        s.hit(b, id).click = [k] { sys::mediaKey(k); };
-    }
-    y += 60;
-    card(L"Glass", 72);
-    s.hit({r.r() - 100, y, 80, 28}, "c.more").click = [] { setPop(Pop::Settings); };
-    ui::text(L"Adjust", {r.r() - 110, y + 6, 84, 18}, 12.5f, 500, t.accent, kRight);
-    std::vector<wstring> names;
-    for (int i = 0; i < kPresetCount; i++) names.push_back(kPresets[i].name);
-    segments(s, "c.look", {x + 10, y + 33, w - 44, 30}, names, g.set.preset, applyPreset);
-    popDone();
+    bool cable = sys::wired();
+    int bt = sys::bluetooth();
+    p.capsule("c.net", at(0, 0, 2), cable ? L"Ethernet" : L"Wi-Fi", st.online ? L"Connected" : L"Off", st.online,
+              page(cable ? L"ms-settings:network-ethernet" : L"ms-settings:network-wifi"), line(cable ? "screen" : "wifi", 2.2f));
+    p.capsule("c.bt", at(0, 1, 2), L"Bluetooth", bt < 0 ? L"Not available" : bt ? L"On" : L"Off", bt == 1, page(L"ms-settings:bluetooth"), line("bluetooth"));
+    p.add("c.media", at(2, 0, 2, 2), 28, nullptr, [&s](const Rect& r) {
+        ui::gradient({r.x + 14, r.y + 14, 36, 36}, 8, rgb(0xFB7185), rgb(0xD02F4E));
+        ui::icon("music", {r.x + 22, r.y + 22, 20, 20}, kWhite, 2.2f);
+        ui::lit(L"Media", {r.x + 14, r.y + 56, r.w - 20, 18}, 13, 600, kWhite);
+        ui::lit(L"Play or skip", {r.x + 14, r.y + 71, r.w - 20, 16}, 11.5f, 500, dim(.75f));
+        struct { const char* i; WORD k; float at, size; } keys[] = {{"rewind", VK_MEDIA_PREV_TRACK, 28, 20}, {"bigplay", VK_MEDIA_PLAY_PAUSE, 68, 27}, {"skip", VK_MEDIA_NEXT_TRACK, 107, 20}};
+        for (int i = 0; i < 3; i++) {
+            auto& o = keys[i];
+            std::string id = "c.k" + std::to_string(i);
+            float cx = r.x + o.at, cy = r.y + 109, z = o.size * (g.activeId == id ? .86f : 1.f);
+            if (i == 1) ui::glyph(o.i, {cx - z / 2, cy - z / 2, z, z}, kWhite); else ui::icon(o.i, {cx - z / 2, cy - z / 2, z, z}, kWhite, 1.9f);
+            WORD k = o.k;
+            s.hit({cx - 18, cy - 18, 36, 36}, id).click = [k] { sys::mediaKey(k); };
+        }
+    });
+    p.capsule("c.near", at(0, 2, 2), L"Nearby", L"Sharing", false, page(L"ms-settings:crossdevice"), line("send"));
+    p.round("c.wid", at(2, 2), g.set.widgets, [] { g.set.widgets = !g.set.widgets; g.set.save(); }, [](Rect r, Color c) {
+        ui::stroke({r.x + 7, r.y + 5, 19, 16}, 4, c, 1.8f);
+        for (int i = 0; i < 3; i++) ui::fill({r.x, r.y + 5 + i * 6.f, 3.6f, 3.6f}, 1.2f, c);
+    });
+    p.round("c.task", at(3, 2), false, [] { setPop(Pop::None); keyChord({VK_LWIN, VK_TAB}); }, [](Rect r, Color c) {
+        ui::stroke({r.x, r.y + 2, 19, 15}, 4, c, 1.8f);
+        ui::fill({r.x + 7, r.y + 8, 19, 15}, 4, rgb(0x5E6068));
+        ui::stroke({r.x + 7, r.y + 8, 19, 15}, 4, c, 1.8f);
+    });
+    p.round("c.dark", at(0, 3), g.th.dark, [] { g.set.theme = g.th.dark ? 1 : 2; g.updateTheme(); g.set.save(); }, [](Rect r, Color c) {
+        ui::icon("ring", r, c, 1.8f);
+        ui::glyph("half", r, c);
+    });
+    p.round("c.dock", at(1, 3), g.set.autoHideDock, [] { g.set.autoHideDock = !g.set.autoHideDock; g.set.save(); }, [](Rect r, Color c) {
+        ui::stroke({r.x + 1, r.y + 4, 24, 18}, 4.5f, c, 1.8f);
+        ui::fill({r.x + 6, r.y + 15, 14, 3.4f}, 1.7f, c);
+    });
+    p.capsule("c.focus", at(2, 3, 2), L"Focus", L"", false, page(L"ms-settings:quiethours"), [](Rect r, Color c) { ui::glyph("moon", r.inset(1), c); });
+    p.add("c.brt", at(0, 4, 4), 31, nullptr, [&s](const Rect& r) { level(s, "c.br", r, L"Display", sys::brightness(), sys::setBrightness, false); });
+    p.add("c.snd", at(0, 5, 4), 31, nullptr, [&s](const Rect& r) {
+        level(s, "c.vol", r, L"Sound", sys::muted() ? 0 : sys::volume(), sys::setVolume, true);
+        Rect b{r.r() - 40, r.y + 27, 26, 26};
+        ui::circle(b.cx(), b.cy(), 13, dim(g.hover("c.out") ? .34f : .20f));
+        ui::stroke({b.cx() - 4.5f, b.cy() - 7, 9, 14}, 2.5f, kWhite, 1.4f);
+        ui::circle(b.cx(), b.cy() + 2.2f, 2.2f, kWhite);
+        ui::circle(b.cx(), b.cy() - 3.4f, 1, kWhite);
+        s.hit(b, "c.out").click = [] { setPop(Pop::None); sys::open(L"ms-settings:sound"); };
+        s.hit({r.x + 6, r.y + 27, 24, 28}, "c.mute").click = [] { sys::setMuted(!sys::muted()); g.redraw(); };
+    });
+}
+
+// Volume popup, top right, when the volume keys are used.
+void hud(Surface& s) {
+    bool on = GetTickCount64() < hudUntil && g.pop != Pop::Control;
+    float k = clampf(g.anim("hud", on ? 1.f : 0.f, 320, 30), 0, 1);
+    if (k < .01f) return;
+    Rect r{s.dipW() - 293, 58 - 14 * (1 - k), 282, 62};
+    GlassPanel p{r, 31};
+    p.kind = 8; p.blur = 3; p.tint = {.13f, .13f, .15f, .20f}; p.opacity = k; p.shadow = .22f; p.drop = 2;
+    s.glass(p);
+    ui::setOpacity(k);
+    level(s, "hud.v", r, L"Sound", sys::muted() ? 0 : sys::volume(), [](float v) { sys::setVolume(v); hudUntil = GetTickCount64() + 1500; }, true);
+    ui::setOpacity(1);
 }
 
 void settingsPanel(Surface& s) {
     auto& t = g.th;
-    float w = std::min(700.f, s.dipW() - 24), h = 452;
+    float w = std::min(700.f, s.dipW() - 24), h = 494;
     Rect r{(s.dipW() - w) / 2, std::max(46.f, (s.dipH() - h) / 2 - 20), w, h};
-    popIn(s, r, r.cx(), r.cy(), .42f, 28);
+    GlassPanel win{{}, 18};
+    win.kind = t.dark ? 3.f : 4.f; win.blur = 24; win.bend = .65f; win.edge = 9; win.shadow = .34f; win.soft = 24; win.drop = 8;
+    popIn(s, r, r.cx(), r.cy(), win);
     s.hit(r, "set");
-    ui::text(L"Glass settings", {r.x + 24, r.y + 14, 300, 28}, 18, 650, t.ink);
-    Rect x{r.r() - 44, r.y + 14, 28, 28};
-    ui::circle(x.cx(), x.cy(), 14, g.hover("set.x") ? t.fillHover : t.fill);
-    ui::icon("close", x.inset(7), t.ink, 2.4f);
+    ui::text(L"Glass settings", {r.x, r.y + 12, w, 28}, 14, 600, t.ink, kCenter);
+    Rect x{r.x + 14, r.y + 17, 18, 18};
+    ui::circle(x.cx(), x.cy(), 6.5f, rgb(0xEC6A5E));
+    if (g.hover("set.x")) ui::icon("close", x.inset(4), rgb(0x5C1812), 3);
     s.hit(x, "set.x").click = [] { setPop(Pop::None); };
 
     float cw = (w - 24 * 3) / 2, lx = r.x + 24, rx = lx + cw + 24, y = r.y + 54;
@@ -498,7 +652,7 @@ void settingsPanel(Surface& s) {
     head(L"Appearance");
     segments(s, "s.theme", {lx, y, cw, 30}, {L"Match Windows", L"Light", L"Dark"}, g.set.theme, [](int i) { g.set.theme = i; g.updateTheme(); g.set.save(); }); y += 39;
     head(L"Behind the glass");
-    if (g.demo) segments(s, "s.back", {lx, y, cw, 30}, {L"Wallpaper", L"Dunes", L"Moving"}, g.set.backdrop - 1, [](int i) { g.set.backdrop = i + 1; g.set.save(); });
+    if (g.demo) segments(s, "s.back", {lx, y, cw, 30}, {L"Wallpaper", L"Waves", L"Moving"}, g.set.backdrop - 1, [](int i) { g.set.backdrop = i + 1; g.set.save(); });
     else segments(s, "s.back", {lx, y, cw, 30}, {L"Live screen", L"Wallpaper only"}, g.set.backdrop == kLive && gfx::liveAvailable() ? 0 : 1,
                   [](int i) { g.set.backdrop = i; g.set.save(); });
     y += 39;
@@ -513,16 +667,17 @@ void settingsPanel(Surface& s) {
     toggle(s, "s.tb", {lx, y, cw, 26}, L"Hide the Windows taskbar", g.set.replaceTaskbar, toggleTaskbar); y += 27;
     flip("s.hide", L"Hide the dock until needed", g.set.autoHideDock);
     flip("s.room", L"Keep windows clear of the bars", g.set.reserveSpace);
+    flip("s.sky", L"Weather widget", g.set.weather);
+    flip("s.sys", L"System widget", g.set.system);
     toggle(s, "s.run", {lx, y, cw, 26}, L"Start when I sign in", sys::startsAtSignIn(), [] { sys::setStartAtSignIn(!sys::startsAtSignIn()); });
 
     y = r.y + 54;
     struct { const char* id; const wchar_t* n; float* v; float lo, hi; bool look; } rows[] = {
-        {"r.ref", L"Refraction", &g.set.look.refraction, 0, 3, true}, {"r.rim", L"Edge depth", &g.set.look.rim, 4, 60, true},
-        {"r.blur", L"Blur", &g.set.look.blur, 0, 40, true},           {"r.disp", L"Colour fringe", &g.set.look.dispersion, 0, 2, true},
-        {"r.tint", L"Tint", &g.set.look.tint, 0, 1, true},            {"r.sat", L"Saturation", &g.set.look.saturation, 0, 2, true},
-        {"r.light", L"Highlights", &g.set.look.highlight, 0, 2, true}, {"r.shadow", L"Shadow", &g.set.look.shadow, 0, 2, true},
-        {"r.radius", L"Corner radius", &g.set.radius, 4, 40, false},  {"r.dock", L"Dock size", &g.set.dockSize, 36, 80, false},
-        {"r.mag", L"Dock magnify", &g.set.magnify, 0, 1, false}};
+        {"r.ref", L"Refraction", &g.set.look.refraction, 0, 8, true}, {"r.edge", L"Edge thickness", &g.set.look.edge, 1, 40, true},
+        {"r.blur", L"Blur", &g.set.look.blur, 0, 30, true},            {"r.split", L"Colour split", &g.set.look.split, 0, .12f, true},
+        {"r.tint", L"Tint", &g.set.look.tint, 0, 1, true},             {"r.light", L"Edge light", &g.set.look.light, 0, 2, true},
+        {"r.shadow", L"Shadow", &g.set.look.shadow, 0, 2, true},       {"r.radius", L"Corner radius", &g.set.radius, 4, 40, false},
+        {"r.dock", L"Dock size", &g.set.dockSize, 36, 80, false},      {"r.mag", L"Dock magnify", &g.set.magnify, 0, 1, false}};
     for (auto& o : rows) {
         ui::text(o.n, {rx, y, 104, 30}, 13, 400, t.ink);
         float* v = o.v;
@@ -562,7 +717,7 @@ struct Calc {   // + - * / ^ % ( ) with the usual precedence
             else if (iswdigit(*p) || *p == L'.') { wchar_t* e; v = wcstod(p, &e); if (e == p) ok = false; p = e; }
             else ok = false;
             ws();
-            if (*p == L'%') { p++; op = true; v /= 100; ws(); }
+            if (*p == L'%') { p++; op = true; v /= 100; ws(); if (p[0] == L'o' && p[1] == L'f' && p[2] == L' ') { p += 3; v *= factor(); } }
             if (ok && *p == L'^') { p++; op = true; v = pow(v, factor()); }
         }
         depth--;
@@ -606,7 +761,7 @@ void search() {
         wchar_t b[64];
         swprintf(b, 64, L"%.12g", v);
         wstring r = b;
-        results.push_back({r, L"Press Enter to copy", L"", "calc", [r] {
+        results.push_back({q + L" = " + r, L"Sum", L"", "calc", [r] {
             if (!OpenClipboard(nullptr)) return;
             EmptyClipboard();
             HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (r.size() + 1) * 2);
@@ -635,6 +790,10 @@ void search() {
     }
     std::stable_sort(found.begin(), found.end(), [](const Scored& a, const Scored& b) { return a.s > b.s; });
     for (auto& f : found) { if (results.size() >= 7) break; results.push_back(f.r); }
+    if (q.compare(0, 8, L"weather ") == 0 && q.size() > 9) {
+        wstring city = query.substr(query.find(L' ', query.find_first_not_of(L' ')) + 1);
+        results.insert(results.begin(), {L"Show the weather for " + city, L"Widget", L"", "cloud", [city] { g.set.city = city; g.set.weather = g.set.widgets = true; g.set.save(); sys::updateWeather(true); }});
+    }
     wstring raw = query;
     results.push_back({L"Search the web for \u201C" + raw + L"\u201D", L"Opens your browser", L"", "globe", [raw] { sys::open(L"https://www.bing.com/search?q=" + urlEncode(raw)); }});
 }
@@ -646,31 +805,30 @@ void runResult(int i) {
     g.redraw();
 }
 void spotlight(Surface& s) {
-    auto& t = g.th;
-    float w = std::min(640.f, s.dipW() - 32), row = 46, h = 60 + (results.empty() ? 0 : 10 + row * results.size());
+    float w = std::min(620.f, s.dipW() - 32), row = 46, top = 82, h = results.empty() ? 76 : top + (row + 4) * results.size() + 6;
     float hh = g.anim("spot.h", h, 520, 40);
-    Rect r{(s.dipW() - w) / 2, s.dipH() * .2f, w, hh};
-    popIn(s, r, r.cx(), r.y + 30, .30f, 28);
+    Rect r{(s.dipW() - w) / 2, std::max(58.f, s.dipH() * .17f), w, hh};
+    GlassPanel glass = menuGlass(28);
+    glass.kind = 2;
+    glass.tint = {.015f, .03f, .045f, .60f};
+    popIn(s, r, r.cx(), r.y + 30, glass);
     s.hit(r, "spot");
-    ui::icon("search", {r.x + 20, r.y + 18, 24, 24}, t.ink2, 1.9f);
-    Rect f{r.x + 58, r.y, w - 80, 60};
-    if (query.empty()) ui::text(L"Search apps, files and settings", f, 21, 400, t.ink3);
-    ui::text(query, f, 21, 400, t.ink);
-    float cx = f.x + std::min(ui::measure(query, 21, 400), f.w) + 1;
-    ui::fill({cx, r.y + 18, 2, 24}, 1, t.accent);
+    Rect f{r.x + 28, r.y + 16, w - 56, 52};
+    if (query.empty()) ui::text(L"Search", f, 24, 500, dim(.42f));
+    ui::text(query, f, 24, 500, kWhite);
+    float cx = f.x + std::min(ui::measure(query, 24, 500), f.w) + 1;
+    ui::fill({cx, f.cy() - 14, 2, 28}, 1, rgb(0x5AB0FF));
     if (!results.empty()) {
         ui::clip({r.x, r.y, r.w, std::max(hh - 4, 0.f)});
-        ui::line(r.x + 18, r.y + 60, r.r() - 18, r.y + 60, t.line);
         for (int i = 0; i < (int)results.size(); i++) {
             auto& o = results[i];
-            Rect c{r.x + 8, r.y + 65 + row * i, w - 16, row - 2};
-            bool sel = i == selected;
-            if (sel) ui::fill(c, 20, t.accent);
-            Rect ic{c.x + 12, c.cy() - 14, 28, 28};
-            if (o.icon) ui::icon(o.icon, ic.inset(3), sel ? rgb(0xFFFFFF) : t.ink2, 1.8f); else appIcon(o.path, ic);
-            float sw = std::min(ui::measure(o.sub, 12, 400) + 4, c.w * .42f);
-            ui::text(o.title, {c.x + 52, c.y, c.w - 70 - sw, c.h}, 14.5f, 500, sel ? rgb(0xFFFFFF) : t.ink);
-            ui::text(o.sub, {c.r() - 16 - sw, c.y, sw, c.h}, 12, 400, sel ? rgb(0xFFFFFF, .8f) : t.ink3, kRight);
+            Rect c{r.x + 10, r.y + top + (row + 4) * i, w - 20, row};
+            if (i == selected) ui::fill(c, 14, dim(.20f)); else if (g.hover("q." + std::to_string(i))) ui::fill(c, 14, dim(.08f));
+            Rect ic{c.x + 14, c.cy() - 13, 26, 26};
+            if (o.icon) ui::icon(o.icon, ic.inset(3), dim(.85f), 2); else appIcon(o.path, ic);
+            float sw = std::min(ui::measure(o.sub, 13, 400) + 4, c.w * .42f);
+            ui::text(o.title, {c.x + 52, c.y, c.w - 72 - sw, c.h}, 15.5f, 500, kWhite);
+            ui::text(o.sub, {c.r() - 16 - sw, c.y, sw, c.h}, 13, 400, dim(.62f), kRight);
             s.hit(c, "q." + std::to_string(i)).click = [i] { runResult(i); };
         }
         ui::unclip();
@@ -689,12 +847,13 @@ void setPop(Pop p) {
         beforeSearch = GetForegroundWindow();
         query.clear();
         search();
-        g.setAnim("spot.h", 60);
+        g.setAnim("spot.h", 76);
     } else if (g.pop == Pop::Spotlight && p == Pop::None && !g.demo && IsWindow(beforeSearch)) {
         SetForegroundWindow(beforeSearch);
     }
     g.pop = p;
     g.setAnim("pop", 0);
+    g.setAnim("drop", 0);
 }
 void openMenu(float x, float y, std::vector<MenuItem> items, bool above) {
     menu = std::move(items);
@@ -726,8 +885,21 @@ void onKey(WPARAM vk) {
 void tick() {
     static ULONGLONG slow = 0, fast = 0;
     ULONGLONG now = GetTickCount64();
+    static ULONGLONG ears = 0;
+    static bool popup = false;
+    if (now - ears > 80) {
+        ears = now;
+        if (sys::pollVolume()) { hudUntil = now + 1500; g.overlay.dirty = true; }
+        if (popup != (now < hudUntil)) { popup = !popup; g.overlay.dirty = true; }
+    }
     if (now - fast > 250) {
         fast = now;
+        if (!g.demo && g.overlay.w) {
+            float l = gfx::brightness({0, 0, g.overlay.w, (LONG)(kBarH * g.overlay.scale)});
+            float was = g.barLight;
+            g.barLight = l < 0 ? 0 : l;
+            if ((was > .70f) != (g.barLight > .70f)) g.overlay.dirty = true;
+        }
         auto w = sys::windows();
         HWND f = GetForegroundWindow(), was = g.foreground;
         bool known = false;
@@ -759,6 +931,9 @@ void tick() {
     if (now - slow > 1000) {
         slow = now;
         if (sys::pollStats()) g.overlay.dirty = true;
+        if (!g.demo) sys::updateWeather();
+        static wstring lang;
+        if (lang != sys::language()) { lang = sys::language(); g.overlay.dirty = true; }
         g.widgets.dirty = true;     // second hand
         static WORD minute = 99;
         SYSTEMTIME t;
@@ -771,6 +946,7 @@ void tick() {
 void buildOverlay(Surface& s) {
     menuBar(s);
     dock(s);
+    hud(s);
     switch (g.pop) {
         case Pop::Menu: drawMenu(s); break;
         case Pop::Control: controlCenter(s); break;
@@ -781,69 +957,118 @@ void buildOverlay(Surface& s) {
 }
 
 // ----------------------------------------------------------------- widgets
+void sky(const Rect& r, int code, bool day) {   // WMO weather code
+    bool sun = code <= 2, cloud = code >= 1;
+    auto body = [&](Rect b) {
+        if (day) { ui::glyph("sun", b, rgb(0xFFC93C)); ui::icon("sun", b, rgb(0xFFC93C), 2.2f); } else ui::glyph("moon", b, rgb(0xFFE7A8));
+    };
+    if (sun) body(cloud ? Rect{r.x + r.w * .40f, r.y - r.h * .12f, r.w * .62f, r.h * .62f} : r);
+    if (cloud) ui::glyph("cloud", {r.x - r.w * .06f, r.y, r.w, r.h}, kWhite);
+    bool snow = (code >= 71 && code <= 77) || code == 85 || code == 86;
+    if (code >= 95) ui::glyph("bolt", {r.cx() - r.w * .2f, r.y + r.h * .55f, r.w * .5f, r.h * .5f}, rgb(0xFFC93C));
+    else if (code >= 51) for (int i = 0; i < 3; i++) {
+        float x = r.x + r.w * (.24f + .2f * i), y = r.y + r.h * .90f;
+        if (snow) ui::circle(x, y, r.w * .05f, kWhite); else ui::line(x, y, x - r.w * .05f, y + r.h * .15f, rgb(0x8FD0FF), r.w * .06f);
+    }
+}
+const wchar_t* skyName(int c) {
+    return c == 0 ? L"Clear" : c == 1 ? L"Mostly Clear" : c == 2 ? L"Partly Cloudy" : c == 3 ? L"Cloudy" : c < 50 ? L"Fog" : c < 60 ? L"Drizzle" :
+           c < 70 ? L"Rain" : c < 80 ? L"Snow" : c < 85 ? L"Showers" : c < 90 ? L"Snow Showers" : L"Thunderstorm";
+}
+
 void buildWidgets(Surface& s) {
     if (!g.set.widgets) return;
-    auto& t = g.th;
-    float pad = 14, side = 150, x = s.dipW() - 2 * side - pad - 22, y = 52, rad = std::min(g.set.radius + 2, 34.f);
-    float tint = std::max(g.set.look.tint, .22f);
+    const float side = 163, gap = 15, x = 46, y = 70, rad = std::min(g.set.radius + 6, 40.f);
+    auto card = [&](Rect r) {
+        GlassPanel p{r, rad};
+        p.kind = 1; p.blur = 14; p.strength = .62f;
+        p.tint = {.16f, .15f, .15f, .16f};
+        s.glass(p);
+    };
     SYSTEMTIME now;
     GetLocalTime(&now);
 
     // Clock
     Rect c{x, y, side, side};
-    s.glass({c, rad, -1, tint, 1, .04f, 1, 5});
-    float cx = c.cx(), cy = c.cy(), rr = side / 2 - 16;
-    for (int i = 0; i < 60; i++) {
-        float a = i / 60.f * 6.2831853f, in = i % 5 ? rr - 2.5f : rr - 7;
-        ui::line(cx + sinf(a) * in, cy - cosf(a) * in, cx + sinf(a) * rr, cy - cosf(a) * rr, i % 5 ? t.ink3 : t.ink, i % 5 ? 1.f : 2.2f);
-    }
-    auto hand = [&](float turn, float len, float w, Color col) {
+    card(c);
+    float cx = c.cx(), cy = c.cy(), R = 68;
+    auto spoke = [&](float turn, float from, float to, float w, Color col) {
         float a = turn * 6.2831853f;
-        ui::line(cx - sinf(a) * 8, cy + cosf(a) * 8, cx + sinf(a) * len, cy - cosf(a) * len, col, w);
+        ui::line(cx + sinf(a) * from, cy - cosf(a) * from, cx + sinf(a) * to, cy - cosf(a) * to, col, w);
     };
-    hand((now.wHour % 12 + now.wMinute / 60.f) / 12, rr * .52f, 5, t.ink);
-    hand((now.wMinute + now.wSecond / 60.f) / 60, rr * .80f, 3.4f, t.ink);
-    hand(now.wSecond / 60.f, rr * .86f, 1.5f, rgb(0xFF6A3D));
-    ui::circle(cx, cy, 3.6f, rgb(0xFF6A3D));
+    ui::softShadow({cx - R, cy - R, 2 * R, 2 * R}, R, 5, .16f);
+    ui::circle(cx, cy, R, rgb(0xF1F2F4));
+    for (int i = 0; i < 60; i++) spoke(i / 60.f, i % 5 ? 63.5f : 61.5f, 65.5f, i % 5 ? .8f : 1.5f, rgb(0x14161A, i % 5 ? .38f : .9f));
+    for (int i = 1; i <= 12; i++) {
+        float a = i / 12.f * 6.2831853f;
+        ui::text(std::to_wstring(i), {cx + sinf(a) * 50.5f - 14, cy - cosf(a) * 50.5f - 10, 28, 20}, 13.5f, 600, rgb(0x14161A), kCenter);
+    }
+    float hour = (now.wHour % 12 + now.wMinute / 60.f) / 12, minute = (now.wMinute + now.wSecond / 60.f) / 60;
+    for (auto& h : {std::make_pair(hour, 34.f), std::make_pair(minute, 53.f)}) {
+        spoke(h.first, 0, h.second, 1.8f, rgb(0x0E1013));
+        spoke(h.first, 9, h.second, 4.4f, rgb(0x0E1013));
+    }
+    spoke(now.wSecond / 60.f, -11, 60, 1.3f, rgb(0xFF9500));
+    ui::circle(cx, cy, 3.4f, rgb(0xFF9500));
+    ui::circle(cx, cy, 1.3f, rgb(0xF1F2F4));
 
     // Calendar, with weeks starting on the user's own first day
-    Rect m{x + side + pad, y, side, side};
-    s.glass({m, rad, -1, tint, 1, .04f, 1, 5});
-    ui::text(dateText(L"MMMM"), {m.x + 15, m.y + 10, side - 30, 20}, 13, 650, t.dark ? rgb(0xFF8A5E) : rgb(0xB8340B));
+    Rect m{x + side + gap, y, side, side};
+    card(m);
+    wstring month = dateText(L"MMMM");
+    for (auto& ch : month) ch = (wchar_t)towupper(ch);
+    ui::lit(month, {m.x + 15, m.y + 11, side - 30, 18}, 12, 600, rgb(0xFF5A4F));
     DWORD first = 0;
     GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&first, sizeof first / sizeof(wchar_t));
     int startDow = (first + 1) % 7;   // locale counts from Monday, SYSTEMTIME from Sunday
     static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     int n = days[now.wMonth - 1] + (now.wMonth == 2 && (now.wYear % 4 == 0 && (now.wYear % 100 || now.wYear % 400 == 0)));
     int lead = (((now.wDayOfWeek - (now.wDay - 1)) % 7 + 7) % 7 - startDow + 7) % 7;
-    int weeks = (lead + n + 6) / 7;
-    float cw = (side - 22) / 7, ch = 100.f / weeks;
+    auto cell = [&](int col, int line) { return Rect{m.x + 21 + col * 20 - 12, m.y + 38 + line * 17.7f - 9, 24, 18}; };
+    for (int i = 0; i < 7; i++) {
+        int dow = (startDow + i) % 7;
+        wchar_t b[16] = L"";
+        GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTESTDAYNAME1 + (dow + 6) % 7, b, 16);
+        ui::lit(wstring(b).substr(0, 1), cell(i, 0), 11, 600, dim(.66f), kCenter);
+    }
     for (int d = 1; d <= n; d++) {
-        int k = lead + d - 1;
-        Rect q{m.x + 11 + (k % 7) * cw, m.y + 36 + (k / 7) * ch, cw, ch};
+        int k = lead + d - 1, dow = (startDow + k) % 7;
+        Rect q = cell(k % 7, 1 + k / 7);
         bool today = d == now.wDay;
-        if (today) ui::circle(q.cx(), q.cy(), 9, rgb(0xFF6A3D));
-        ui::text(std::to_wstring(d), q, 10.5f, today ? 700 : 500, today ? rgb(0xFFFFFF) : t.ink, kCenter);
+        if (today) ui::circle(q.cx(), q.cy() + .5f, 9, rgb(0xFF453A));
+        ui::lit(std::to_wstring(d), q, 11.5f, 600, today || (dow != 0 && dow != 6) ? kWhite : dim(.62f), kCenter);
+    }
+
+    // Weather
+    float left = x;
+    if (g.set.weather) {
+        Rect u{left, y + side + gap, side, side};
+        left += side + gap;
+        card(u);
+        sys::Weather w = sys::weather();
+        if (g.demo && !w.ok) { w.ok = true; w.city = L"Sample"; w.temp = 21; w.high = 24; w.low = 13; w.code = 2; }   // the demo window never goes online
+        ui::lit(w.ok ? w.city : L"Weather", {u.x + 15, u.y + 11, side - 24, 20}, 13, 600, kWhite);
+        if (w.ok) {
+            ui::lit(std::to_wstring(w.temp) + L"\u00B0", {u.x + 14, u.y + 30, side - 20, 52}, 45, 400, kWhite);
+            sky({u.x + 14, u.y + 86, 27, 27}, w.code, w.day);
+            ui::lit(skyName(w.code), {u.x + 15, u.y + 115, side - 20, 17}, 12, 600, kWhite);
+            ui::lit(L"H:" + std::to_wstring(w.high) + L"\u00B0  L:" + std::to_wstring(w.low) + L"\u00B0", {u.x + 15, u.y + 131, side - 20, 17}, 12, 600, kWhite);
+        } else ui::lit(L"Waiting for a connection", {u.x + 15, u.y + 115, side - 20, 17}, 11, 500, dim(.8f));
     }
 
     // System
-    y += side + pad;
-    Rect u{x, y, side * 2 + pad, 126};
-    s.glass({u, rad, -1, tint, 1, .03f, 1, 5});
-    auto& st = sys::stats();
-    struct { const wchar_t* n; float v; unsigned col; wstring sub; } rings[] = {
-        {L"Processor", st.cpu, 0x2FA8FF, L""},
-        {L"Memory", st.mem, 0x34C38F, sizeText(st.memUsed) + L" of " + sizeText(st.memTotal)},
-        {L"Disk", st.disk, 0xFFB02E, sizeText(st.diskFree) + L" free"}};
-    float w3 = u.w / 3;
-    for (int i = 0; i < 3; i++) {
-        float rx = u.x + w3 * (i + .5f), ry = u.y + 44;
-        float v = g.anim("ring" + std::to_string(i), rings[i].v, 60, 16);
-        ui::arc(rx, ry, 25, 0, 1, t.dark ? rgb(0xFFFFFF, .16f) : rgb(0x0B1220, .13f), 6);
-        ui::arc(rx, ry, 25, 0, clampf(v, .01f, 1), rgb(rings[i].col), 6);
-        ui::text(std::to_wstring((int)(rings[i].v * 100 + .5f)) + L"%", {rx - 25, ry - 10, 50, 20}, 12.5f, 650, t.ink, kCenter);
-        ui::text(rings[i].n, {rx - w3 / 2, u.y + 78, w3, 17}, 12.5f, 600, t.ink, kCenter);
-        ui::text(rings[i].sub, {rx - w3 / 2, u.y + 95, w3, 16}, 11, 400, t.ink2, kCenter);
+    if (g.set.system) {
+        Rect u{left, y + side + gap, side, side};
+        card(u);
+        auto& st = sys::stats();
+        struct { const wchar_t* n; float v; unsigned col; } rows[] = {{L"Processor", st.cpu, 0x5AC8FA}, {L"Memory", st.mem, 0x63E07A}, {L"Disk", st.disk, 0xFFB340}};
+        for (int i = 0; i < 3; i++) {
+            float ry = u.y + 14 + i * 46, v = clampf(rows[i].v, 0, 1);
+            ui::lit(rows[i].n, {u.x + 15, ry, 90, 18}, 12, 600, kWhite);
+            ui::lit(std::to_wstring((int)(v * 100 + .5f)) + L"%", {u.r() - 65, ry, 50, 18}, 12, 600, dim(.85f), kRight);
+            ui::fill({u.x + 15, ry + 23, side - 30, 5}, 2.5f, dim(.22f));
+            ui::fill({u.x + 15, ry + 23, std::max(5.f, (side - 30) * v), 5}, 2.5f, rgb(rows[i].col));
+        }
     }
 }
 }  // namespace shell

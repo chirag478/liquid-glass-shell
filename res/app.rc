@@ -2,6 +2,10 @@
 1 RT_MANIFEST "app.manifest"
 GLASS_HLSL RCDATA "../shaders/glass.hlsl"
 SCENE_HLSL RCDATA "../shaders/scene.hlsl"
+INTER_400 RCDATA "fonts/Inter-400Regular.ttf"
+INTER_500 RCDATA "fonts/Inter-500Medium.ttf"
+INTER_600 RCDATA "fonts/Inter-600SemiBold.ttf"
+INTER_700 RCDATA "fonts/Inter-700Bold.ttf"
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION 0,1,0,0
 PRODUCTVERSION 0,1,0,0

@@ -4,7 +4,7 @@
 //   LiquidGlassShell.exe --demo          everything inside one ordinary window
 //   LiquidGlassShell.exe --restore       put the Windows taskbar back
 //   ... --demo --shot out.bmp [--open files|search|control|settings|menu]
-//                             [--look 0-4] [--dark|--light] [--backdrop 1-3]
+//                             [--look 0-3] [--dark|--light] [--backdrop 1-3] [--size 1920x1080]
 #include "app.h"
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -32,6 +32,7 @@ Surface* pressedOn = nullptr;
 LARGE_INTEGER freq, start;
 double lastFrame = 0;
 wstring shotPath, openWhat;
+int shotW = 1360, shotH = 840;
 
 double seconds() { LARGE_INTEGER n; QueryPerformanceCounter(&n); return double(n.QuadPart - start.QuadPart) / freq.QuadPart; }
 void fail(const wstring& m) { MessageBoxW(nullptr, m.c_str(), L"Liquid Glass Shell", MB_ICONERROR); }
@@ -168,9 +169,9 @@ void updateBars() {
     float k = g.overlay.scale;
     bool on = g.set.reserveSpace;
     RECT t = mon, b = mon;
-    t.bottom = t.top + (LONG)(41 * k);
+    t.bottom = t.top + (LONG)(40 * k);
     b.bottom -= (LONG)(g.bottomInset * k);          // sit above the taskbar while it is showing
-    b.top = b.bottom - (LONG)((g.set.dockSize + 32) * k);
+    b.top = b.bottom - (LONG)((g.set.dockSize + 41) * k);
     setBar(bars[0], on, t);
     setBar(bars[1], on && !g.set.autoHideDock, b);
 }
@@ -278,16 +279,17 @@ bool frame(bool force = false) {
         std::vector<RECT> interest;
         for (Surface* s : {&g.overlay, &g.widgets, &g.files}) if (s->visible)
             for (auto& p : s->panels) {
-                Rect r = p.r.inset(-(8 + std::max(g.set.look.blur, 18.f) + g.set.look.rim * g.set.look.refraction));
+                auto& l = g.set.look;       // the rim looks inwards, on thin panels past the other side
+                float edge = p.edge > 0 ? p.edge : l.edge, past = l.refraction * p.bend * 120 / edge + 12 - std::min(p.r.w, p.r.h);
+                Rect r = p.r.inset(-(4 + std::max(l.blur, p.blur) + std::max(past, 0.f)));
                 float k = s->scale;
                 interest.push_back({s->x + (LONG)(r.x * k), s->y + (LONG)(r.y * k), s->x + (LONG)(r.r() * k), s->y + (LONG)(r.b() * k)});
             }
         changed |= gfx::pollCapture(interest);
     } else if (gfx::captureRunning()) gfx::stopCapture();
-    bool rippling = g.time - g.rippleStart < 1.6f;
-    bool moving = g.set.backdrop == kReel || g.set.backdrop == kDunes;
+    bool moving = g.set.backdrop == kReel;
     bool dirty = g.overlay.dirty || (g.widgets.visible && g.widgets.dirty) || (g.files.visible && g.files.dirty);
-    if (!force && !changed && !rippling && !moving && !dirty) return false;
+    if (!force && !changed && !moving && !dirty) return false;
 
     g.dt = (float)std::min(t - lastFrame, 1.0 / 30);
     g.time = (float)t;
@@ -459,7 +461,7 @@ bool createDemo(wstring& error) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &a, 0);
     UINT dpi = GetDpiForSystem();
     float k = dpi / 96.f;
-    int w = std::min((int)(1360 * k), (int)(a.right - a.left)), h = std::min((int)(840 * k), (int)(a.bottom - a.top));
+    int w = std::min((int)(shotW * k), (int)(a.right - a.left)), h = std::min((int)(shotH * k), (int)(a.bottom - a.top));
     RECT r{a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - h) / 2, 0, 0};
     r.right = r.left + w; r.bottom = r.top + h;
     DWORD style = shotPath.empty() ? WS_OVERLAPPEDWINDOW : WS_POPUP;
@@ -473,12 +475,12 @@ bool createDemo(wstring& error) {
     auto& q = files::demoRect;
     q.w = std::min(q.w, r.right / k - 40);
     q.h = std::min(q.h, r.bottom / k - 170);
-    q.x = clampf(q.x, 20, std::max(20.f, r.right / k - q.w - 350));
+    q.x = clampf(q.x, 20, std::max(20.f, r.right / k - q.w - 40));
     gfx::resizeSurface(g.files, (int)((q.w + 96) * k), (int)((q.h + 96) * k));   // room for its shadow
     g.files.build = [](Surface& s) { files::build(s, {48, 48, files::demoRect.w, files::demoRect.h}); };
     if (!gfx::makeSwapChain(g.overlay, d, false, error)) return false;
     ShowWindow(d, SW_SHOW);
-    files::show(true);
+    if (openWhat != L"none") files::show(true);
     return true;
 }
 
@@ -578,6 +580,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         if (a == L"--dark") theme = 2;
         if (a == L"--light") theme = 1;
         if (a == L"--shot" && more) shotPath = argv[++i];
+        if (a == L"--size" && more) swscanf(argv[++i], L"%dx%d", &shotW, &shotH);
         if (a == L"--open" && more) openWhat = argv[++i];
         if (a == L"--look" && more) look = _wtoi(argv[++i]);
         if (a == L"--backdrop" && more) back = _wtoi(argv[++i]);
@@ -596,7 +599,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
     QueryPerformanceCounter(&start);
 
     g.set.load();
-    if (g.demo && g.set.backdrop == kLive) g.set.backdrop = kDunes;
+    if (g.demo && g.set.backdrop == kLive) g.set.backdrop = kWaves;
     if (!g.demo && g.set.backdrop > kWallpaper) g.set.backdrop = kLive;
     if (look >= 0 && look < kPresetCount) { g.set.look = kPresets[look].look; g.set.preset = look; }
     if (theme >= 0) g.set.theme = theme;
@@ -655,15 +658,16 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         }
         if (!shotPath.empty()) {
             double t = seconds();
-            if (t > 1.2 && !openWhat.empty()) {
-                if (openWhat == L"search") { shell::setPop(Pop::Spotlight); for (wchar_t c : wstring(L"12*7+3")) shell::onChar(c); }
+            if (t > 1.2 && !openWhat.empty() && !g.overlay.hits.empty()) {
+                if (openWhat == L"search") { shell::setPop(Pop::Spotlight); for (wchar_t c : wstring(L"15% of 80")) shell::onChar(c); }
                 if (openWhat == L"control") shell::setPop(Pop::Control);
                 if (openWhat == L"settings") shell::setPop(Pop::Settings);
                 if (openWhat == L"menu") for (auto& i : g.overlay.hits) if (i.id == "m.view") { auto f = i.click; f(); break; }
                 if (openWhat == L"none") files::show(false);
                 openWhat.clear();
             }
-            if (t > 3.5) { frame(true); bool ok = gfx::saveScene(shotPath.c_str()); return ok ? 0 : 2; }
+            if ((t > 3.5 && !g.overlay.dirty) || t > 30) {   // once everything has come to rest
+                frame(true); bool ok = gfx::saveScene(shotPath.c_str()); return ok ? 0 : 2; }
         }
         if (!frame()) MsgWaitForMultipleObjectsEx(0, nullptr, overlayHidden ? 60 : g.overlay.dirty ? 2 : 7, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }

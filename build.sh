@@ -12,5 +12,5 @@ for f in src/*.cpp; do "$CXX" "${FLAGS[@]}" -c "$f" -o "$OUT/$(basename "${f%.cp
 for p in "${pids[@]}"; do wait "$p"; done
 "$CXX" -municode -mwindows -static -s "$OUT"/*.o "$OUT/app.res" -o "$OUT/LiquidGlassShell.exe" \
   -ld3d11 -ldxgi -ld2d1 -ldwrite -ldcomp -ld3dcompiler_47 -lwindowscodecs -ldwmapi -lshell32 -lshlwapi -lpropsys \
-  -lole32 -loleaut32 -luuid -lwbemuuid -lwininet -lversion -lwinmm -lgdi32 -luser32 -ladvapi32
+  -lole32 -loleaut32 -luuid -lwbemuuid -lwininet -liphlpapi -lversion -lwinmm -lgdi32 -luser32 -ladvapi32
 echo "Built $OUT/LiquidGlassShell.exe"

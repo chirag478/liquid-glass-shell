@@ -12,6 +12,8 @@
 #include <endpointvolume.h>
 #include <wbemidl.h>
 #include <wininet.h>
+#include <bluetoothapis.h>
+#include <iphlpapi.h>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -20,12 +22,11 @@
 
 // ---------------------------------------------------------------- settings
 const Preset kPresets[] = {
-    //            refr  rim  blur  disp  tint  sat   light shadow
-    {L"Clear",   {1.60f, 24, 1.2f, 0.50f, 0.10f, 1.20f, 1.00f, 0.90f}},
-    {L"Frosted", {0.90f, 20, 11.f, 0.15f, 0.34f, 1.35f, 0.80f, 0.85f}},
-    {L"Prism",   {2.00f, 30, 0.4f, 1.60f, 0.06f, 1.30f, 1.20f, 1.00f}},
-    {L"Deep",    {2.60f, 40, 2.5f, 0.50f, 0.16f, 1.25f, 1.10f, 1.20f}},
-    {L"Quiet",   {0.55f, 14, 22.f, 0.00f, 0.58f, 1.10f, 0.50f, 0.60f}},
+    //               refr   edge  blur  split  tint  light shadow
+    {L"Slab",       {2.15f, 5.f,  3.f,  .020f, 0.f,  1.f,  1.f}},
+    {L"Water drop", {6.50f, 26.f, 0.f,  .030f, 0.f,  1.f,  1.f}},
+    {L"Frosted",    {1.40f, 9.f,  20.f, .015f, .30f, 1.f,  1.f}},
+    {L"Prism",      {4.00f, 14.f, 0.f,  .120f, 0.f,  1.f,  1.f}},
 };
 const int kPresetCount = (int)(sizeof kPresets / sizeof kPresets[0]);
 
@@ -47,31 +48,31 @@ static void iniSet(const wchar_t* sec, const wchar_t* key, const wchar_t* v) {
 }
 struct Field { const wchar_t* name; float* v; float lo, hi; };
 static std::vector<Field> numbers(Settings& s) {
-    return {{L"refraction", &s.look.refraction, 0, 3}, {L"rim", &s.look.rim, 4, 60}, {L"blur", &s.look.blur, 0, 40},
-            {L"dispersion", &s.look.dispersion, 0, 2}, {L"tint", &s.look.tint, 0, 1}, {L"saturation", &s.look.saturation, 0, 2},
-            {L"highlight", &s.look.highlight, 0, 2}, {L"shadow", &s.look.shadow, 0, 2}, {L"radius", &s.radius, 4, 40},
+    return {{L"refraction", &s.look.refraction, 0, 8}, {L"edge", &s.look.edge, 1, 40}, {L"blur", &s.look.blur, 0, 30},
+            {L"split", &s.look.split, 0, .12f}, {L"tint", &s.look.tint, 0, 1}, {L"light", &s.look.light, 0, 2}, {L"shadow", &s.look.shadow, 0, 2}, {L"radius", &s.radius, 4, 40},
             {L"dockSize", &s.dockSize, 36, 80}, {L"magnify", &s.magnify, 0, 1}};
 }
 struct Flag { const wchar_t* name; bool* v; };
 static std::vector<Flag> flags(Settings& s) {
     return {{L"replaceTaskbar", &s.replaceTaskbar}, {L"reserveSpace", &s.reserveSpace},
-            {L"autoHideDock", &s.autoHideDock}, {L"widgets", &s.widgets}};
+            {L"autoHideDock", &s.autoHideDock}, {L"widgets", &s.widgets}, {L"weather", &s.weather}, {L"system", &s.system}};
 }
 void Settings::load() {
     look = kPresets[0].look;
     for (auto& f : numbers(*this)) {
-        wstring v = iniGet(L"Settings", f.name);
+        wstring v = iniGet(L"Glass", f.name);
         if (!v.empty()) { float x = (float)_wtof(v.c_str()); if (x == x) *f.v = clampf(x, f.lo, f.hi); }
     }
-    for (auto& f : flags(*this)) *f.v = iniGet(L"Settings", f.name, *f.v ? L"1" : L"0") == L"1";
+    for (auto& f : flags(*this)) *f.v = iniGet(L"Glass", f.name, *f.v ? L"1" : L"0") == L"1";
     auto pick = [](const wchar_t* n, int def, int lo, int hi) {
-        int v = _wtoi(iniGet(L"Settings", n, std::to_wstring(def)).c_str());
+        int v = _wtoi(iniGet(L"Glass", n, std::to_wstring(def)).c_str());
         return v < lo || v > hi ? def : v;
     };
     preset = pick(L"preset", 0, -1, kPresetCount - 1);
     theme = pick(L"theme", 0, 0, 2);
     backdrop = pick(L"backdrop", kLive, kLive, kReel);
     fpsCap = pick(L"fpsCap", 60, 0, 240);
+    city = iniGet(L"Glass", L"city");
     pinned.clear();
     if (iniGet(L"Dock", L"saved") == L"1") {
         for (int i = 0; i < 40; i++) {
@@ -98,12 +99,13 @@ void Settings::load() {
 void Settings::save() const {
     Settings copy = *this;
     wchar_t b[32];
-    for (auto& f : numbers(copy)) { swprintf(b, 32, L"%.3f", *f.v); iniSet(L"Settings", f.name, b); }
-    for (auto& f : flags(copy)) iniSet(L"Settings", f.name, *f.v ? L"1" : L"0");
-    iniSet(L"Settings", L"preset", std::to_wstring(preset).c_str());
-    iniSet(L"Settings", L"theme", std::to_wstring(theme).c_str());
-    if (!g.demo) iniSet(L"Settings", L"backdrop", std::to_wstring(backdrop).c_str());
-    iniSet(L"Settings", L"fpsCap", std::to_wstring(fpsCap).c_str());
+    for (auto& f : numbers(copy)) { swprintf(b, 32, L"%.3f", *f.v); iniSet(L"Glass", f.name, b); }
+    for (auto& f : flags(copy)) iniSet(L"Glass", f.name, *f.v ? L"1" : L"0");
+    iniSet(L"Glass", L"preset", std::to_wstring(preset).c_str());
+    iniSet(L"Glass", L"theme", std::to_wstring(theme).c_str());
+    if (!g.demo) iniSet(L"Glass", L"backdrop", std::to_wstring(backdrop).c_str());
+    iniSet(L"Glass", L"fpsCap", std::to_wstring(fpsCap).c_str());
+    iniSet(L"Glass", L"city", city.c_str());
     WritePrivateProfileStringW(L"Dock", nullptr, nullptr, iniPath().c_str());
     iniSet(L"Dock", L"saved", L"1");
     for (size_t i = 0; i < pinned.size(); i++) iniSet(L"Dock", (L"app" + std::to_wstring(i)).c_str(), pinned[i].c_str());
@@ -514,6 +516,131 @@ bool pollStats() {
     }
     return fabsf(old.cpu - now.cpu) > 0.005f || old.mem != now.mem || old.battery != now.battery || old.charging != now.charging ||
            old.online != now.online || fabsf(oldVol - vol) > 0.004f || oldMute != mute;
+}
+bool pollVolume() {
+    if (!endpoint) return false;
+    float v = vol;
+    BOOL m = mute;
+    endpoint->GetMasterVolumeLevelScalar(&v);
+    endpoint->GetMute(&m);
+    bool changed = fabsf(v - vol) > .004f || (m != 0) != mute;
+    vol = v;
+    mute = m != 0;
+    return changed;
+}
+int bluetooth() {
+    static ULONGLONG at = 0;
+    static int state = -1;
+    if (at && GetTickCount64() - at < 5000) return state;
+    at = GetTickCount64();
+    background([] {
+        // Loaded on demand: Windows Server and slim editions do not have it.
+        typedef HANDLE(WINAPI * First)(const BLUETOOTH_FIND_RADIO_PARAMS*, HANDLE*);
+        typedef BOOL(WINAPI * Close)(HANDLE);
+        static HMODULE m = LoadLibraryExW(L"bthprops.cpl", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static auto first = m ? (First)(void*)GetProcAddress(m, "BluetoothFindFirstRadio") : nullptr;
+        static auto close = m ? (Close)(void*)GetProcAddress(m, "BluetoothFindRadioClose") : nullptr;
+        BLUETOOTH_FIND_RADIO_PARAMS p{sizeof p};
+        HANDLE radio = nullptr;
+        int s = -1;
+        if (HANDLE f = first && close ? first(&p, &radio) : nullptr) { s = 1; CloseHandle(radio); close(f); }   // radios that are off are not listed
+        onMain([s] { if (s != state) { state = s; g.redraw(); } });
+    });
+    return state;
+}
+bool wired() {
+    static ULONGLONG at = 0;
+    static bool cable = false;
+    if (at && GetTickCount64() - at < 5000) return cable;
+    at = GetTickCount64();
+    DWORD i = 0;
+    MIB_IFROW row{};
+    if (GetBestInterface(0x08080808, &i) == NO_ERROR) { row.dwIndex = i; if (GetIfEntry(&row) == NO_ERROR) cable = row.dwType == IF_TYPE_ETHERNET_CSMACD; }
+    return cable;
+}
+wstring language() {
+    HKL k = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), nullptr));
+    wchar_t n[16] = L"";
+    GetLocaleInfoW(MAKELCID(LOWORD(k), SORT_DEFAULT), LOCALE_SISO639LANGNAME, n, 16);
+    wstring s = n;
+    for (auto& c : s) c = (wchar_t)towupper(c);
+    return s.empty() ? L"EN" : s.substr(0, 2);
+}
+
+// ----------------------------------------------------------------- weather
+// open-meteo.com needs a place. Without a chosen city, ipwho.is names the one your internet address belongs to.
+static Weather sky;
+const Weather& weather() { return sky; }
+static std::string fetch(const wstring& url) {
+    std::string out;
+    HINTERNET net = InternetOpenW(L"LiquidGlassShell", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
+    if (!net) return out;
+    DWORD ms = 8000;
+    InternetSetOptionW(net, INTERNET_OPTION_CONNECT_TIMEOUT, &ms, sizeof ms);
+    InternetSetOptionW(net, INTERNET_OPTION_RECEIVE_TIMEOUT, &ms, sizeof ms);
+    if (HINTERNET f = InternetOpenUrlW(net, url.c_str(), nullptr, 0, INTERNET_FLAG_SECURE | INTERNET_FLAG_NO_COOKIES | INTERNET_FLAG_NO_UI | INTERNET_FLAG_RELOAD, 0)) {
+        char b[4096];
+        DWORD n;
+        while (out.size() < 65536 && InternetReadFile(f, b, sizeof b, &n) && n) out.append(b, n);
+        InternetCloseHandle(f);
+    }
+    InternetCloseHandle(net);
+    return out;
+}
+static std::string jsonAfter(const std::string& s, const char* name, const char* from = "") {   // the raw value of "name", after `from`
+    size_t p = s.find(from);
+    if (p == std::string::npos) return "";
+    p = s.find("\"" + std::string(name) + "\":", p);
+    if (p == std::string::npos) return "";
+    p += strlen(name) + 3;
+    if (s[p] == '[') p++;
+    if (s[p] == '"') { size_t e = s.find('"', p + 1); return e == std::string::npos ? "" : s.substr(p + 1, e - p - 1); }
+    return s.substr(p, s.find_first_of(",]}", p) - p);
+}
+static wstring fromJson(const std::string& s) {
+    std::vector<wchar_t> b(s.size() + 1);
+    wstring w(b.data(), MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), b.data(), (int)b.size())), o;
+    for (size_t i = 0; i < w.size(); i++) {
+        if (w[i] == L'\\' && i + 5 < w.size() && w[i + 1] == L'u') { o += (wchar_t)wcstoul(w.substr(i + 2, 4).c_str(), nullptr, 16); i += 5; }
+        else o += w[i];
+    }
+    return o;
+}
+void updateWeather(bool force) {
+    static ULONGLONG next = 0;
+    static int request = 0;
+    if (!g.set.weather || (!force && GetTickCount64() < next)) return;
+    next = GetTickCount64() + 30 * 60 * 1000;
+    int id = ++request;
+    wstring city = g.set.city;
+    std::thread([city, id] {
+        std::string place;
+        wstring name;
+        if (city.empty()) { place = fetch(L"https://ipwho.is/?fields=city,latitude,longitude"); name = fromJson(jsonAfter(place, "city")); }
+        else {
+            wchar_t esc[1024]; DWORD n = 1024;
+            if (InternetCanonicalizeUrlW((L"https://geocoding-api.open-meteo.com/v1/search?count=1&name=" + city).c_str(), esc, &n, 0)) place = fetch(esc);
+            name = fromJson(jsonAfter(place, "name"));
+        }
+        std::string lat = jsonAfter(place, "latitude"), lon = jsonAfter(place, "longitude");
+        Weather w;
+        if (!lat.empty() && !lon.empty()) {
+            DWORD us = 0;
+            GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IMEASURE | LOCALE_RETURN_NUMBER, (LPWSTR)&us, sizeof us / sizeof(wchar_t));
+            std::string s = fetch(L"https://api.open-meteo.com/v1/forecast?forecast_days=1&timezone=auto&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min&latitude=" +
+                                  wstring(lat.begin(), lat.end()) + L"&longitude=" + wstring(lon.begin(), lon.end()) + (us ? L"&temperature_unit=fahrenheit" : L""));
+            auto num = [&](const char* n, const char* in) { return (int)lround(atof(jsonAfter(s, n, in).c_str())); };
+            w.ok = !jsonAfter(s, "temperature_2m", "\"current\":").empty();
+            w.city = name;
+            w.temp = num("temperature_2m", "\"current\":"); w.code = num("weather_code", "\"current\":"); w.day = num("is_day", "\"current\":") != 0;
+            w.high = num("temperature_2m_max", "\"daily\":"); w.low = num("temperature_2m_min", "\"daily\":");
+        }
+        onMain([w, id] {
+            if (id != request) return;
+            if (w.ok) sky = w; else next = GetTickCount64() + 3 * 60 * 1000;   // offline: try again soon, keep the last reading
+            g.widgets.dirty = true;
+        });
+    }).detach();
 }
 float volume() { return vol; }
 bool muted() { return mute; }

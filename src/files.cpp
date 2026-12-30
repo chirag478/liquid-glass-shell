@@ -6,7 +6,7 @@
 #include <cwctype>
 
 namespace files {
-Rect demoRect{150, 92, 760, 470};
+Rect demoRect{440, 150, 700, 430};
 std::function<void(int)> windowCommand;
 std::function<void()> requestShow;
 
@@ -205,7 +205,9 @@ bool onKey(WPARAM vk) {
 void build(Surface& s, Rect a) {
     if (!open_ || tabs.empty()) return;
     auto& t = g.th;
-    s.glass({a, g.set.radius, -1, std::max(g.set.look.tint, .30f), 1, 0, 1.3f, 9});
+    GlassPanel win{a, 18};
+    win.kind = t.dark ? 3.f : 4.f; win.blur = 24; win.bend = .65f; win.edge = 9; win.shadow = .36f; win.soft = 22; win.drop = 8;
+    s.glass(win);
 
     if (g.demo) s.hit({a.x, a.y, a.w, 46}, "f.caption").drag = [a](float fx, float fy) {
         static float sx, sy;
@@ -216,26 +218,26 @@ void build(Surface& s, Rect a) {
         g.files.dirty = true;
     };
 
-    // Window buttons, on the right as everywhere else in Windows
-    const char* icons[] = {"minimize", "maximize", "close"};
-    int cmds[] = {SW_MINIMIZE, SW_MAXIMIZE, SW_HIDE};
-    for (int i = g.demo ? 2 : 0; i < 3; i++) {
-        Rect b{a.r() - 14 - (3 - i) * 32.f, a.y + 9, 28, 28};
-        std::string id = "f.w" + std::to_string(i);
-        bool hot = g.hover(id);
-        ui::circle(b.cx(), b.cy(), 13, hot ? (i == 2 ? rgb(0xE5484D) : t.fillHover) : t.fill);
-        ui::icon(icons[i], b.inset(7.5f), hot && i == 2 ? rgb(0xFFFFFF) : t.ink, 2.3f);
+    // Window buttons
+    const char* icons[] = {"close", "minimize", "plus"};
+    const unsigned face[] = {0xEC6A5E, 0xF4BF4F, 0x61C554}, mark[] = {0x6B1A12, 0x7A5410, 0x1B5A14};
+    int cmds[] = {SW_HIDE, SW_MINIMIZE, SW_MAXIMIZE};
+    bool near_ = g.hover("f.w0") || g.hover("f.w1") || g.hover("f.w2");
+    for (int i = 0; i < 3; i++) {
+        Rect b{a.x + 13 + i * 20.f, a.y + 13, 20, 20};
+        ui::circle(b.cx(), b.cy(), 6.5f, rgb(face[i]));
+        if (near_) ui::icon(icons[i], b.inset(5), rgb(mark[i]), 3);
         int c = cmds[i];
-        s.hit(b, id).click = [c] { if (c == SW_HIDE) show(false); else if (windowCommand) windowCommand(c); };
+        s.hit(b, "f.w" + std::to_string(i)).click = [c] { if (c == SW_HIDE) show(false); else if (windowCommand) windowCommand(c); };
     }
 
     // Tabs
-    float tabsW = a.w - 14 - 150, tw = std::min(190.f, (tabsW - 34) / tabs.size()), x = a.x + 14;
+    float tabsW = a.w - 14 - 84, tw = std::min(190.f, (tabsW - 34) / tabs.size()), x = a.x + 84;
     for (int i = 0; i < (int)tabs.size(); i++) {
         Rect b{x, a.y + 8, tw - 6, 30};
         std::string id = "f.t" + std::to_string(tabs[i]->id);
         bool on = i == current;
-        if (on) ui::fill(b, 15, t.dark ? rgb(0xFFFFFF, .20f) : rgb(0xFFFFFF, .78f));
+        if (on) ui::fill(b, 15, t.fillHover);
         else ui::fill(b, 15, g.hover(id) ? t.fillHover : t.fill.alpha(.5f));
         ui::text(title(tabs[i]->path), {b.x + 14, b.y, b.w - 40, b.h}, 13, on ? 600 : 400, on ? t.ink : t.ink2);
         auto& h = s.hit(b, id);
@@ -295,17 +297,18 @@ void build(Surface& s, Rect a) {
     // Sidebar
     y += 44;
     float side = a.w < 560 ? 0.f : 158.f;
+    if (side > 0) ui::fill({a.x + 8, y, side - 10, a.b() - y - 8}, 12, t.fill);
     if (side > 0) {
         struct Place { const wchar_t* n; const char* i; const GUID* id; };
         static const Place places[] = {{L"Home", "home", &FOLDERID_Profile}, {L"Desktop", "desktop", &FOLDERID_Desktop}, {L"Documents", "document", &FOLDERID_Documents},
             {L"Downloads", "download", &FOLDERID_Downloads}, {L"Pictures", "picture", &FOLDERID_Pictures}, {L"Music", "music", &FOLDERID_Music}, {L"Videos", "video", &FOLDERID_Videos}};
         static const std::vector<wstring> paths = [] { std::vector<wstring> v; for (auto& p : places) v.push_back(sys::knownFolder(*p.id)); return v; }();
-        float sy = y + 2;
+        float sy = y + 6;
         auto row = [&](const std::string& id, const wchar_t* n, const char* icon, const wstring& path) {
             if (sy + 30 > a.b() - 10) return;
             Rect b{a.x + 10, sy, side - 14, 30};
             bool on = tab.path == path;
-            if (on || g.hover(id)) ui::fill(b, 10, on ? t.fillHover : t.fill);
+            if (on || g.hover(id)) ui::fill(b.inset(3, 0), 8, on ? t.fillHover : t.fill);
             ui::icon(icon, {b.x + 9, b.cy() - 8.5f, 17, 17}, on ? t.accent : t.ink2, 1.9f);
             ui::text(n, {b.x + 34, b.y, b.w - 38, b.h}, 13, on ? 600 : 400, t.ink);
             s.hit(b, id).click = [path] { go(cur(), path); };
@@ -318,8 +321,7 @@ void build(Surface& s, Rect a) {
 
     // Contents
     content = {a.x + 10 + side, y, a.w - 20 - side, a.b() - y - 10};
-    ui::fill(content, std::max(g.set.radius - 9, 6.f), t.paper.alpha(t.dark ? .55f : .72f));
-    s.hit(content, "f.content").click = [] { cur().sel = -1; g.files.dirty = true; };
+        s.hit(content, "f.content").click = [] { cur().sel = -1; g.files.dirty = true; };
     s.hits.back().wheel = [](float n) { cur().scroll -= n * 90; g.files.dirty = true; };
     float rowH = list ? 32.f : 112.f;
     int cols = columns(), rows = ((int)tab.shown.size() + cols - 1) / cols;

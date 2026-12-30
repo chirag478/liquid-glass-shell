@@ -1,5 +1,6 @@
 // Small 2D drawing kit on Direct2D: text, shapes and a stroked icon set.
 #include "app.h"
+#include <dwrite_3.h>
 #include <map>
 #include <cstdlib>
 
@@ -10,6 +11,7 @@ ComPtr<ID2D1SolidColorBrush> brush;
 ComPtr<IDWriteFactory> dwrite;
 wstring family;
 ComPtr<ID2D1StrokeStyle> roundCap;
+ComPtr<IDWriteFontCollection> bundled;           // Inter, from the program file
 
 ID2D1SolidColorBrush* ink(Color c) {
     if (!brush) gfx::dc->CreateSolidColorBrush(D2D1::ColorF(0), &brush);
@@ -30,13 +32,33 @@ ID2D1StrokeStyle* caps() {
 }
 D2D1_RECT_F rf(const Rect& r) { return {r.x, r.y, r.r(), r.b()}; }
 
+void loadFonts() {
+    ComPtr<IDWriteFactory5> f;                    // Windows 10 1703 and later
+    ComPtr<IDWriteInMemoryFontFileLoader> loader;
+    ComPtr<IDWriteFontSetBuilder1> set;
+    if (FAILED(dwrite.As(&f)) || FAILED(f->CreateInMemoryFontFileLoader(&loader)) || FAILED(f->RegisterFontFileLoader(loader.Get())) ||
+        FAILED(f->CreateFontSetBuilder(&set))) return;
+    for (auto name : {L"INTER_400", L"INTER_500", L"INTER_600", L"INTER_700"}) {
+        HRSRC r = FindResourceW(nullptr, name, RT_RCDATA);
+        ComPtr<IDWriteFontFile> file;
+        if (!r || FAILED(loader->CreateInMemoryFontFileReference(f.Get(), LockResource(LoadResource(nullptr, r)), SizeofResource(nullptr, r), nullptr, &file)) ||
+            FAILED(set->AddFontFile(file.Get()))) return;
+    }
+    ComPtr<IDWriteFontSet> fonts;
+    ComPtr<IDWriteFontCollection1> c;
+    if (FAILED(set->CreateFontSet(&fonts)) || FAILED(f->CreateFontCollectionFromFontSet(fonts.Get(), &c))) return;
+    UINT32 i; BOOL ok = FALSE;
+    if (SUCCEEDED(c->FindFamilyName(L"Inter", &i, &ok)) && ok) { bundled = c; family = L"Inter"; }
+}
+
 IDWriteTextFormat* format(float size, int weight) {
     if (!dwrite) {
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)dwrite.GetAddressOf());
         ComPtr<IDWriteFontCollection> fonts;
         dwrite->GetSystemFontCollection(&fonts, FALSE);
         family = L"Segoe UI";
-        for (auto name : {L"Segoe UI Variable Text", L"Segoe UI", L"Inter", L"Noto Sans", L"DejaVu Sans"}) {
+        loadFonts();
+        if (!bundled) for (auto name : {L"Segoe UI Variable Text", L"Segoe UI", L"Inter", L"Noto Sans", L"DejaVu Sans"}) {
             UINT32 i; BOOL ok = FALSE;
             if (fonts && SUCCEEDED(fonts->FindFamilyName(name, &i, &ok)) && ok) { family = name; break; }
         }
@@ -44,7 +66,7 @@ IDWriteTextFormat* format(float size, int weight) {
     static std::map<std::pair<int, int>, ComPtr<IDWriteTextFormat>> cache;
     auto& f = cache[{(int)(size * 4), weight}];
     if (!f) {
-        dwrite->CreateTextFormat(family.c_str(), nullptr, (DWRITE_FONT_WEIGHT)weight, DWRITE_FONT_STYLE_NORMAL,
+        dwrite->CreateTextFormat(family.c_str(), bundled.Get(), (DWRITE_FONT_WEIGHT)weight, DWRITE_FONT_STYLE_NORMAL,
                                  DWRITE_FONT_STRETCH_NORMAL, size, L"", &f);
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -89,6 +111,14 @@ const std::map<std::string, const char*> kIcons = {
     {"widgets", "M4.5 4.5 L19.5 4.5 L19.5 10 L4.5 10 Z O 7.6 16.6 3 M14 14 L19.5 14 L19.5 19.5 L14 19.5 Z"},
     {"globe", "O 12 12 8.5 M3.5 12 L20.5 12 M12 3.5 C7.5 8 7.5 16 12 20.5 C16.5 16 16.5 8 12 3.5"},
     {"calc", "M6 3.5 L18 3.5 L18 20.5 L6 20.5 Z M9 7.5 L15 7.5 M9 12 L9.1 12 M12 12 L12.1 12 M15 12 L15.1 12 M9 16 L9.1 16 M12 16 L12.1 16 M15 16 L15.1 16"},
+    {"speaker", "M3.5 9.5 L3.5 14.5 L7 14.5 L12 18.8 L12 5.2 L7 9.5 Z"}, {"wave1", "M15.3 9.2 C16.6 10.8 16.6 13.2 15.3 14.8"},
+    {"wave2", "M18 6.8 C20.8 9.8 20.8 14.2 18 17.2"}, {"slash", "M15.5 9.5 L20.5 14.5 M20.5 9.5 L15.5 14.5"},
+    {"screen", "M4 4.8 L20 4.8 L20 15.6 L4 15.6 Z M12 15.6 L12 19.4 M8.4 19.4 L15.6 19.4"},
+    {"send", "M20.5 3.8 L3.6 10.6 L11.4 12.8 L13.6 20.6 Z"}, {"half", "M12 3.6 C7.4 3.6 3.6 7.4 3.6 12 C3.6 16.6 7.4 20.4 12 20.4 Z"},
+    {"ring", "O 12 12 8.4"}, {"skip", "M3.5 6.8 L3.5 17.2 L11.5 12 Z M12 6.8 L12 17.2 L20 12 Z"},
+    {"rewind", "M20.5 6.8 L20.5 17.2 L12.5 12 Z M12 6.8 L12 17.2 L4 12 Z"}, {"half2", "M9 4 L9 20 L20 12 Z"},
+    {"bigplay", "M7 4.5 L7 19.5 L19.5 12 Z"}, {"cloud", "M7 18.5 C3.6 18.5 2.6 13.6 6.2 12.8 C6.4 8.2 13 7 14.8 11.2 C19.4 10 21.6 18.5 16.4 18.5 Z"},
+    {"code", "M8 8 L4 12 L8 16 M16 8 L20 12 L16 16"}, {"bag", "M5 8.5 L19 8.5 L18 20 L6 20 Z M9 8.5 C9 3.5 15 3.5 15 8.5"},
     {"look", "O 9 12 5.5 O 15 12 5.5"},
     {"bolt", "M13 3.5 L6 13.5 L11.5 13.5 L11 20.5 L18 10.5 L12.5 10.5 Z"},
 };
@@ -106,12 +136,13 @@ ID2D1PathGeometry* iconPath(const char* name) {
     p->Open(&k);
     const char* s = it->second;
     bool open = false;
+    k->SetFillMode(D2D1_FILL_MODE_WINDING);
     auto num = [&] { char* e; float v = strtof(s, &e); s = e; return v; };
     auto pt = [&] { float x = num(); float y = num(); return D2D1_POINT_2F{x, y}; };
     auto end = [&](D2D1_FIGURE_END how) { if (open) k->EndFigure(how); open = false; };
     while (*s) {
         char c = *s++;
-        if (c == 'M') { end(D2D1_FIGURE_END_OPEN); k->BeginFigure(pt(), D2D1_FIGURE_BEGIN_HOLLOW); open = true; }
+        if (c == 'M') { end(D2D1_FIGURE_END_OPEN); k->BeginFigure(pt(), D2D1_FIGURE_BEGIN_FILLED); open = true; }
         else if (c == 'L') k->AddLine(pt());
         else if (c == 'C') { D2D1_BEZIER_SEGMENT b; b.point1 = pt(); b.point2 = pt(); b.point3 = pt(); k->AddBezier(b); }
         else if (c == 'Z') end(D2D1_FIGURE_END_CLOSED);
@@ -119,7 +150,7 @@ ID2D1PathGeometry* iconPath(const char* name) {
             end(D2D1_FIGURE_END_OPEN);
             D2D1_POINT_2F o = pt();
             float r = num(), q = r * 0.5523f;
-            k->BeginFigure({o.x + r, o.y}, D2D1_FIGURE_BEGIN_HOLLOW);
+            k->BeginFigure({o.x + r, o.y}, D2D1_FIGURE_BEGIN_FILLED);
             k->AddBezier({{o.x + r, o.y + q}, {o.x + q, o.y + r}, {o.x, o.y + r}});
             k->AddBezier({{o.x - q, o.y + r}, {o.x - r, o.y + q}, {o.x - r, o.y}});
             k->AddBezier({{o.x - r, o.y - q}, {o.x - q, o.y - r}, {o.x, o.y - r}});
@@ -162,34 +193,76 @@ void arc(float cx, float cy, float r, float from, float to, Color c, float width
     for (int i = 0; i <= n; i++) {
         float a = (from + (to - from) * i / n - 0.25f) * 6.2831853f;
         D2D1_POINT_2F q{cx + cosf(a) * r, cy + sinf(a) * r};
-        if (i) k->AddLine(q); else k->BeginFigure(q, D2D1_FIGURE_BEGIN_HOLLOW);
+        if (i) k->AddLine(q); else k->BeginFigure(q, D2D1_FIGURE_BEGIN_FILLED);
     }
     k->EndFigure(D2D1_FIGURE_END_OPEN);
     k->Close();
     gfx::dc->DrawGeometry(p.Get(), ink(c), width, caps());
 }
-void text(const wstring& s, const Rect& r, float size, int weight, Color c, Align a) {
-    if (s.empty() || r.w <= 0) return;
-    auto f = format(size, weight);
-    f->SetTextAlignment(a == kCenter ? DWRITE_TEXT_ALIGNMENT_CENTER : a == kRight ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
-    gfx::dc->DrawText(s.c_str(), (UINT32)s.size(), f, rf(r), ink(c), D2D1_DRAW_TEXT_OPTIONS_CLIP);
-}
-float measure(const wstring& s, float size, int weight) {
+// Inter is drawn for large sizes to sit a little tighter than its default.
+static ComPtr<IDWriteTextLayout> layout(const wstring& s, float size, int weight, float w, float h, Align a) {
     auto f = format(size, weight);
     ComPtr<IDWriteTextLayout> l;
-    DWRITE_TEXT_METRICS m{};
-    if (SUCCEEDED(dwrite->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 4000, 100, &l))) l->GetMetrics(&m);
-    return m.widthIncludingTrailingWhitespace;
+    if (FAILED(dwrite->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, std::max(w, 0.f), std::max(h, 0.f), &l))) return nullptr;
+    l->SetTextAlignment(a == kCenter ? DWRITE_TEXT_ALIGNMENT_CENTER : a == kRight ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING);
+    ComPtr<IDWriteTextLayout1> l1;
+    if (bundled && SUCCEEDED(l.As(&l1))) l1->SetCharacterSpacing(0, size * -.016f, 0, {0, (UINT32)s.size()});
+    return l;
 }
-void icon(const char* name, const Rect& r, Color c, float width) {
+void text(const wstring& s, const Rect& r, float size, int weight, Color c, Align a) {
+    if (s.empty() || r.w <= 0) return;
+    if (auto l = layout(s, size, weight, r.w, r.h, a)) gfx::dc->DrawTextLayout({r.x, r.y}, l.Get(), ink(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+}
+void lit(const wstring& s, const Rect& r, float size, int weight, Color c, Align a) {
+    if (s.empty() || r.w <= 0) return;
+    auto l = layout(s, size, weight, r.w, r.h, a);
+    if (!l) return;
+    if (c.r > .5f) for (auto& o : {D2D1_POINT_2F{0, .6f}, D2D1_POINT_2F{-.7f, .9f}, D2D1_POINT_2F{.7f, .9f}, D2D1_POINT_2F{0, 1.7f}})
+        gfx::dc->DrawTextLayout({r.x + o.x, r.y + o.y}, l.Get(), ink(rgb(0, .10f * c.a)));
+    gfx::dc->DrawTextLayout({r.x, r.y}, l.Get(), ink(c));
+}
+float measure(const wstring& s, float size, int weight) {
+    DWRITE_TEXT_METRICS m{};
+    if (auto l = layout(s, size, weight, 4000, 100, kLeft)) l->GetMetrics(&m);
+    return m.widthIncludingTrailingWhitespace + .5f;
+}
+void gradient(const Rect& r, float radius, Color top, Color bottom) {
+    static std::map<std::pair<unsigned, unsigned>, ComPtr<ID2D1LinearGradientBrush>> cache;
+    auto key = [](Color c) { return (unsigned)(c.a * 255) << 24 | (unsigned)(c.r * 255) << 16 | (unsigned)(c.g * 255) << 8 | (unsigned)(c.b * 255); };
+    auto& b = cache[{key(top), key(bottom)}];
+    if (!b) {
+        D2D1_GRADIENT_STOP s[2] = {{0, D2D1::ColorF(top.r, top.g, top.b, top.a)}, {1, D2D1::ColorF(bottom.r, bottom.g, bottom.b, bottom.a)}};
+        ComPtr<ID2D1GradientStopCollection> c;
+        gfx::dc->CreateGradientStopCollection(s, 2, &c);
+        if (!c || FAILED(gfx::dc->CreateLinearGradientBrush({{0, 0}, {0, 1}}, c.Get(), &b))) return;
+    }
+    b->SetStartPoint({0, r.y});
+    b->SetEndPoint({0, r.b()});
+    b->SetOpacity(opacity);
+    gfx::dc->FillRoundedRectangle(D2D1_ROUNDED_RECT{rf(r), radius, radius}, b.Get());
+}
+void softShadow(const Rect& r, float radius, float size, float alpha) {
+    const int n = 6;
+    for (int i = 0; i < n; i++) {
+        float d = size * (1 - (i + .5f) / n * 1.25f);
+        fill({r.x - d, r.y - d + size * .35f, r.w + 2 * d, r.h + 2 * d}, radius + d, rgb(0, alpha / n * 1.6f * (i + 1) / n));
+    }
+}
+static void withIcon(const char* name, const Rect& r, const std::function<void(ID2D1PathGeometry*)>& draw) {
     auto p = iconPath(name);
     if (!p) return;
     float k = std::min(r.w, r.h) / 24;
     D2D1_MATRIX_3X2_F old;
     gfx::dc->GetTransform(&old);
     gfx::dc->SetTransform(D2D1::Matrix3x2F(k, 0, 0, k, r.cx() - 12 * k, r.cy() - 12 * k) * *D2D1::Matrix3x2F::ReinterpretBaseType(&old));
-    gfx::dc->DrawGeometry(p, ink(c), width, caps());
+    draw(p);
     gfx::dc->SetTransform(old);
+}
+void icon(const char* name, const Rect& r, Color c, float width) {
+    withIcon(name, r, [&](ID2D1PathGeometry* p) { gfx::dc->DrawGeometry(p, ink(c), width, caps()); });
+}
+void glyph(const char* name, const Rect& r, Color c) {
+    withIcon(name, r, [&](ID2D1PathGeometry* p) { gfx::dc->FillGeometry(p, ink(c)); gfx::dc->DrawGeometry(p, ink(c), 1.2f, caps()); });
 }
 void image(ID2D1Bitmap1* b, const Rect& r, float alpha) {
     if (b) gfx::dc->DrawBitmap(b, rf(r), alpha * opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);

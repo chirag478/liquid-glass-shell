@@ -11,7 +11,8 @@ ComPtr<ID2D1DeviceContext> dc;
 Texture scene;
 
 namespace {
-struct GlassCB { float rect[4], shape[4], optic[4], tint[4], light[4], screen[4], origin[4], ripple[4]; };
+struct GlassCB { float v[11][4]; };                      // uA .. uK in glass.hlsl
+struct FlowCB { float n[4], a[12][4], b[12][4]; };
 struct SceneCB { float dest[4], target[4], uv[4]; };
 static_assert(sizeof(GlassCB) % 16 == 0 && sizeof(SceneCB) % 16 == 0, "constant buffers are 16-byte aligned");
 
@@ -23,8 +24,12 @@ ComPtr<ID2D1Device> d2dDevice;
 ComPtr<IDCompositionDevice> dcomp;
 std::vector<ComPtr<IUnknown>> compositionTree;   // keeps targets and visuals alive
 ComPtr<ID3D11VertexShader> vsGlass, vsQuad;
-ComPtr<ID3D11PixelShader> psGlass, psCopy, psOpaque, psDunes, psReel;
-ComPtr<ID3D11Buffer> glassCB, sceneCB;
+ComPtr<ID3D11PixelShader> psGlass, psCopy, psOpaque, psWaves, psReel;
+ComPtr<ID3D11Buffer> glassCB, flowCB, sceneCB;
+ComPtr<ID3D11Texture2D> probe;                  // small copy of the screen the processor can read
+std::vector<BYTE> seen;                         // its pixels, 4 bytes each
+int probeW = 0, probeH = 0;
+const int kProbe = 3;                           // mip level: one probe pixel is 8 x 8 screen pixels
 ComPtr<ID3D11SamplerState> sampler;
 ComPtr<ID3D11BlendState> blendOver;
 ComPtr<ID3D11RasterizerState> raster;
@@ -233,7 +238,7 @@ bool init(HMONITOR monitor, bool warpOk, wstring& error) {
     };
     if (!vs(glassSrc, glassLen, "glass.hlsl", "VSMain", vsGlass) || !ps(glassSrc, glassLen, "glass.hlsl", "PSMain", psGlass) ||
         !vs(sceneSrc, sceneLen, "scene.hlsl", "VSQuad", vsQuad) || !ps(sceneSrc, sceneLen, "scene.hlsl", "PSCopy", psCopy) ||
-        !ps(sceneSrc, sceneLen, "scene.hlsl", "PSOpaque", psOpaque) || !ps(sceneSrc, sceneLen, "scene.hlsl", "PSDunes", psDunes) ||
+        !ps(sceneSrc, sceneLen, "scene.hlsl", "PSOpaque", psOpaque) || !ps(sceneSrc, sceneLen, "scene.hlsl", "PSWaves", psWaves) ||
         !ps(sceneSrc, sceneLen, "scene.hlsl", "PSReel", psReel)) {
         if (error.empty()) error = L"The graphics driver refused a shader.";
         return false;
@@ -245,6 +250,8 @@ bool init(HMONITOR monitor, bool warpOk, wstring& error) {
     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     bd.ByteWidth = sizeof(GlassCB);
     dev->CreateBuffer(&bd, nullptr, &glassCB);
+    bd.ByteWidth = sizeof(FlowCB);
+    dev->CreateBuffer(&bd, nullptr, &flowCB);
     bd.ByteWidth = sizeof(SceneCB);
     dev->CreateBuffer(&bd, nullptr, &sceneCB);
 
@@ -266,7 +273,7 @@ bool init(HMONITOR monitor, bool warpOk, wstring& error) {
     rd.ScissorEnable = TRUE;
     rd.DepthClipEnable = TRUE;
     dev->CreateRasterizerState(&rd, &raster);
-    return glassCB && sceneCB && sampler && blendOver && raster;
+    return glassCB && flowCB && sceneCB && sampler && blendOver && raster;
 }
 
 void resizeScene(int w, int h) { if (scene.w != w || scene.h != h) makeTexture(scene, w, h, true, true); }
@@ -327,7 +334,50 @@ bool makeSwapChain(Surface& s, HWND hwnd, bool composition, wstring& error) {
 // ------------------------------------------------------------------ capture
 bool liveAvailable() { return output && sys::build() >= 19041; }
 bool captureRunning() { return haveFrame; }
-void stopCapture() { dup = nullptr; haveFrame = false; captured = {}; }
+void stopCapture() { dup = nullptr; haveFrame = false; captured = {}; seen.clear(); }
+
+// Windows reports areas around our own windows as changed every time we draw, although the capture leaves us out.
+// Believing that would make each frame cause the next one, so look at the picture itself: true if it differs.
+static bool pictureChanged(const std::vector<RECT>& areas) {
+    ctx->GenerateMips(captured.srv.Get());
+    D3D11_TEXTURE2D_DESC d;
+    captured.tex->GetDesc(&d);
+    UINT w = std::max(1u, d.Width >> kProbe), h = std::max(1u, d.Height >> kProbe);
+    if (!probe || probeW != (int)w || probeH != (int)h) {
+        d.Width = w; d.Height = h; d.MipLevels = 1; d.BindFlags = 0; d.MiscFlags = 0;
+        d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        probe = nullptr;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &probe))) return true;
+        probeW = w; probeH = h;
+        seen.clear();
+    }
+    ctx->CopySubresourceRegion(probe.Get(), 0, 0, 0, 0, captured.tex.Get(), kProbe, nullptr);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx->Map(probe.Get(), 0, D3D11_MAP_READ, 0, &m))) return true;
+    bool first = seen.size() != (size_t)w * h * 4, changed = first || rotation != 0;
+    if (first) seen.resize((size_t)w * h * 4);
+    for (size_t i = 0; i < areas.size() && !changed; i++) {
+        auto& a = areas[i];
+        int x0 = std::max(0L, a.left >> kProbe), x1 = std::min((LONG)w, (a.right >> kProbe) + 1);
+        int y0 = std::max(0L, a.top >> kProbe), y1 = std::min((LONG)h, (a.bottom >> kProbe) + 1);
+        for (int y = y0; y < y1 && x1 > x0 && !changed; y++)
+            changed = memcmp(&seen[((size_t)y * w + x0) * 4], (BYTE*)m.pData + (size_t)y * m.RowPitch + x0 * 4, (size_t)(x1 - x0) * 4) != 0;
+    }
+    if (changed) for (UINT y = 0; y < h; y++) memcpy(&seen[(size_t)y * w * 4], (BYTE*)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
+    ctx->Unmap(probe.Get(), 0);
+    return changed;
+}
+float brightness(const RECT& r) {
+    if (seen.empty() || rotation) return -1;
+    double sum = 0;
+    int n = 0;
+    for (int y = std::max(0L, r.top >> kProbe); y <= (r.bottom >> kProbe) && y < probeH; y++)
+        for (int x = std::max(0L, r.left >> kProbe); x <= (r.right >> kProbe) && x < probeW; x++, n++) {
+            const BYTE* p = &seen[((size_t)y * probeW + x) * 4];
+            sum += .114 * p[0] + .587 * p[1] + .299 * p[2];
+        }
+    return n ? (float)(sum / n / 255) : -1;
+}
 
 bool pollCapture(const std::vector<RECT>& interest) {
     if (!startCapture()) return false;
@@ -366,10 +416,11 @@ bool pollCapture(const std::vector<RECT>& interest) {
         if (SUCCEEDED(res.As(&frame))) {
             D3D11_TEXTURE2D_DESC d;
             frame->GetDesc(&d);
-            if (captured.w != (int)d.Width || captured.h != (int)d.Height) makeTexture(captured, d.Width, d.Height, false, false);
+            if (captured.w != (int)d.Width || captured.h != (int)d.Height) makeTexture(captured, d.Width, d.Height, true, true);
             if (d.Format == DXGI_FORMAT_B8G8R8A8_UNORM && captured.tex) {
-                ctx->CopyResource(captured.tex.Get(), frame.Get());
+                ctx->CopySubresourceRegion(captured.tex.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
                 haveFrame = true;
+                if (relevant) relevant = pictureChanged(interest);
             }
         }
     }
@@ -399,7 +450,7 @@ void drawBackdrop(int backdrop, float time) {
             ctx->ClearRenderTargetView(scene.rtv.Get(), col);
         }
     } else {
-        quad(backdrop == kReel ? psReel.Get() : psDunes.Get(), nullptr, cb);
+        quad(backdrop == kReel ? psReel.Get() : psWaves.Get(), nullptr, cb);
     }
     endPass();
     ctx->GenerateMips(scene.srv.Get());
@@ -436,34 +487,61 @@ void drawUi(Surface& s) {
     dc->SetTarget(nullptr);
 }
 
-void drawSurface(Surface& s, float time) {
+void drawSurface(Surface& s, float) {
     const float clear[4] = {};
     beginPass(s.out.rtv.Get(), s.w, s.h, true);
     ctx->ClearRenderTargetView(s.out.rtv.Get(), clear);
     const Look& l = g.set.look;
-    float k = s.scale;
+    const float k = s.scale;
     ctx->VSSetShader(vsGlass.Get(), nullptr, 0);
     ctx->PSSetShader(psGlass.Get(), nullptr, 0);
-    ctx->VSSetConstantBuffers(0, 1, glassCB.GetAddressOf());
-    ctx->PSSetConstantBuffers(0, 1, glassCB.GetAddressOf());
+    ID3D11Buffer* buffers[] = {glassCB.Get(), flowCB.Get()};
+    ctx->PSSetConstantBuffers(0, 2, buffers);
     ctx->PSSetShaderResources(0, 1, scene.srv.GetAddressOf());
-    float age = time - g.rippleStart;
-    for (auto& p : s.panels) {
+    auto cap = [](const GlassPanel& p) { return std::min(p.radius, std::min(p.r.w, p.r.h) / 2); };
+    for (size_t at = 0; at < s.panels.size(); at++) {
+        auto& p = s.panels[at];
         if (p.opacity <= 0.003f || p.r.w < 1 || p.r.h < 1) continue;
-        GlassCB c{};
-        float v[8][4] = {
-            {p.r.cx() * k, p.r.cy() * k, p.r.w * k / 2, p.r.h * k / 2},
-            {p.radius * k, (p.rim >= 0 ? p.rim : l.rim) * k, l.refraction, l.dispersion},
-            {std::max(l.blur, p.blur) * k, l.saturation, p.magnify * l.refraction, p.opacity},
-            {g.th.glass.r, g.th.glass.g, g.th.glass.b, p.tint >= 0 ? p.tint : l.tint},
-            {g.mx - s.x, g.my - s.y, l.highlight, l.shadow * p.shadow},
-            {(float)scene.w, (float)scene.h, k, g.th.dark ? 1.f : 0.f},
-            {(float)s.x, (float)s.y, (float)s.w, (float)s.h},
-            {g.rippleX - s.x, g.rippleY - s.y, age < 1.6f ? age : -1.f, 0.55f}};
-        memcpy(&c, v, sizeof c);
-        upload(glassCB.Get(), c);
-        ctx->Draw(4, 0);
+        FlowCB f{};
+        if (p.flow && p.reach > .05f) {
+            int n = 0;
+            for (size_t j = 0; j < s.panels.size() && n < 12; j++) {
+                auto& q = s.panels[j];
+                if (j == at || q.flow != p.flow || q.r.w < 1 || q.opacity <= .003f) continue;
+                float a4[4] = {q.r.cx() - p.r.cx(), q.r.cy() - p.r.cy(), q.r.w / 2, q.r.h / 2}, b4[4] = {cap(q), q.opacity, (float)j, 0};
+                memcpy(f.a[n], a4, 16);
+                memcpy(f.b[n++], b4, 16);
+            }
+            f.n[0] = (float)n; f.n[1] = p.reach; f.n[2] = (float)at;
+        }
+        upload(flowCB.Get(), f);
+        bool label = p.kind > 8.5f, menu = p.kind > 1.5f && p.kind < 2.5f, window = p.kind > 2.5f && p.kind < 4.5f;
+        float m = 8 + std::max({p.soft * (menu ? 3.f : 2.5f), p.reach * 3, label ? 14.f : 0.f});    // room for its shadow
+        float x0 = std::max(0.f, floorf((p.r.x - m) * k)), y0 = std::max(0.f, floorf((p.r.y - m) * k));
+        float x1 = std::min((float)s.w, ceilf((p.r.r() + m) * k)), y1 = std::min((float)s.h, ceilf((p.r.b() + m) * k));
+        if (x1 <= x0 || y1 <= y0) continue;
+        float tint = std::max(p.tint.a, window || menu || label ? 0.f : l.tint);
+        const Color& c = p.tint.a >= tint ? p.tint : g.th.glass;
+        float light = window || menu ? 1.f : l.light;
+        GlassCB cb = {{
+            {(float)s.w, (float)s.h, p.r.cx() * k, p.r.cy() * k},
+            {p.r.w * k, p.r.h * k, (float)s.x, (float)s.y},
+            {(float)scene.w, (float)scene.h, k, 0},
+            {l.refraction * p.bend, p.edge > 0 ? p.edge : l.edge, l.split, tint},
+            {0, cap(p), p.shadow * l.shadow, p.soft},
+            {c.r, c.g, c.b, p.opacity},
+            {x0, y0, x1, y1},
+            {0, p.drop, m, 1},
+            {label ? 3.f : 0.f, 1, std::max(l.blur, p.blur), 0},
+            {label ? p.tail : p.glow, label ? 6.4f : g.mx / k - s.x / k - p.r.cx(), label ? 1.f : g.my / k - s.y / k - p.r.cy(), std::max(p.r.w, 60.f)},
+            {p.kind, 1, p.strength * light, 0}}};
+        upload(glassCB.Get(), cb);
+        D3D11_RECT clip{(LONG)x0, (LONG)y0, (LONG)x1, (LONG)y1};
+        ctx->RSSetScissorRects(1, &clip);
+        ctx->Draw(3, 0);
     }
+    D3D11_RECT all{0, 0, s.w, s.h};
+    ctx->RSSetScissorRects(1, &all);
     SceneCB cb{{0, 0, (float)s.w, (float)s.h}, {(float)s.w, (float)s.h, 0, 0}, {0, 0, 1, 1}};
     quad(psCopy.Get(), s.ui.srv.Get(), cb);
     endPass();
