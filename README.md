@@ -68,3 +68,5 @@ It is an ordinary app: public Windows APIs, no administrator rights, no hooks, n
 | `res/fonts/`, `web/fonts/` | Inter and M PLUS Rounded 1c, under the SIL Open Font License |
 
 `--demo --shot out.bmp` with `--open files|search|control|settings|menu|none`, `--look 0-3`, `--size 1920x1080`, `--dark` / `--light` and `--backdrop 1-3` saves a picture and exits, which is handy for checking shader changes.
+
+`--stats out.txt` adds a line each second saying how many frames were drawn and why, for tracking down needless work.
