@@ -334,6 +334,8 @@ bool frame(bool force = false) {
 }
 
 // ------------------------------------------------------- window procedures
+// ValidateRect is not enough here: Windows then repeats WM_PAINT for the search window without end.
+void painted(HWND h) { PAINTSTRUCT p; BeginPaint(h, &p); EndPaint(h, &p); }
 LRESULT CALLBACK shellProc(HWND h, UINT m, WPARAM w, LPARAM l) {   // overlay, widgets, catchers, keys, bars
     if (m == taskbarCreated && taskbarCreated && h == g.overlay.hwnd) {   // Explorer restarted
         for (auto& b : bars) b.on = false;
@@ -359,7 +361,7 @@ LRESULT CALLBACK shellProc(HWND h, UINT m, WPARAM w, LPARAM l) {   // overlay, w
         case WM_QUERYENDSESSION: return TRUE;
         case WM_ENDSESSION: if (w && h == g.overlay.hwnd) taskbar::replace(false); return 0;
         case WM_CLOSE: if (h == g.overlay.hwnd) g.running = false; return 0;
-        case WM_PAINT: ValidateRect(h, nullptr); return 0;
+        case WM_PAINT: painted(h); return 0;
         case WM_ERASEBKGND: return 1;
     }
     return DefWindowProcW(h, m, w, l);
@@ -419,7 +421,7 @@ LRESULT CALLBACK filesProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_SYSKEYDOWN: if (w != VK_F4 && w != VK_SPACE) { keyDown(w); return 0; } break;
         case WM_CHAR: charIn((wchar_t)w); return 0;
         case WM_CLOSE: files::show(false); return 0;
-        case WM_PAINT: ValidateRect(h, nullptr); return 0;
+        case WM_PAINT: painted(h); return 0;
         case WM_ERASEBKGND: return 1;
     }
     return DefWindowProcW(h, m, w, l);
@@ -455,7 +457,7 @@ LRESULT CALLBACK demoProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_SYSKEYDOWN: if (w != VK_F4 && w != VK_SPACE) { keyDown(w); return 0; } break;
         case WM_CHAR: charIn((wchar_t)w); return 0;
         case WM_CLOSE: g.running = false; return 0;
-        case WM_PAINT: ValidateRect(h, nullptr); return 0;
+        case WM_PAINT: painted(h); return 0;
         case WM_ERASEBKGND: return 1;
     }
     return DefWindowProcW(h, m, w, l);
@@ -590,7 +592,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         if (a == L"--light") theme = 1;
         if (a == L"--shot" && more) shotPath = argv[++i];
         if (a == L"--stats" && more) statsPath = argv[++i];
-        if (a == L"--size" && more) swscanf(argv[++i], L"%dx%d", &shotW, &shotH);
+        if (a == L"--size" && more) swscanf_s(argv[++i], L"%dx%d", &shotW, &shotH);
         if (a == L"--open" && more) openWhat = argv[++i];
         if (a == L"--look" && more) look = _wtoi(argv[++i]);
         if (a == L"--backdrop" && more) back = _wtoi(argv[++i]);
@@ -673,7 +675,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE, PWSTR, int) {
         static double nextStats = 1;
         if (!statsPath.empty() && seconds() > nextStats) {
             nextStats += 1;
-            if (FILE* f = _wfopen(statsPath.c_str(), L"a")) {
+            FILE* f = nullptr;
+            if (!_wfopen_s(&f, statsPath.c_str(), L"a") && f) {
                 fprintf(f, "t=%.1f loops=%d frames=%d drawing=%.0fms because: screen=%d pointer=%d bars=%d widgets=%d files=%d\n", seconds(), stats.loops, stats.frames, stats.drawing * 1000, stats.screen, stats.pointer, stats.overlay, stats.widgets, stats.files);
                 for (auto& q : seen) if (q.second > 60) {
                     wchar_t name[80] = L"";
